@@ -58,8 +58,48 @@
 | `v1.35` | `v1.35.12` | `v1.35.0` | `containerd v2.4.4` + `runc v1.6.1` + `registry v2.8.3`（`cgroup v2`） | `linux/amd64`, `linux/arm64` |
 | `v1.36` | `v1.36.8` | `v1.36.0` | `containerd v2.4.4` + `runc v1.6.1` + `registry v2.8.3`（`cgroup v2`） | `linux/amd64`, `linux/arm64` |
 
-- **Sealos CLI（`cli/`）**：基线 `labring/sealos@v5.2.0`（`sealos`、`sealctl`、`image-cri-shim`、`lvscare`）。
+- **Sealos CLI（`cli/`）**：基于 `labring/sealos@v5.2.0` 基线的本仓衍生发行版 **`v5.2.0-sk.1`**（包含 `sealos`、`sealctl`、`image-cri-shim`、`lvscare`）。
 - **控制面与 `pause` 镜像**：构建 rootfs 时自动通过对应版本 `kubeadm config images list --kubernetes-version=vX.Y.Z` 解析生成 `images/shim/DefaultImageList` 与 `sandboxImage`。
+
+---
+
+## 下载与安装 CLI
+
+> **CLI 版本号规范**：本仓库发布的 CLI 统一采用 **`v<上游基线>-sk.<N>`**（例如 `v5.2.0-sk.1`），用于与官方 [`labring/sealos`](https://github.com/labring/sealos) 发版清晰区分；该 CLI 已补齐 `containerd 2.x`（`version = 3`）`cgroup driver` 解析适配，**可直接用于部署本仓库已发布的 `v1.34.13`、`v1.35.12`、`v1.36.8` 集群镜像**。
+
+无需登录 GitHub，可直接从 [GitHub Releases](https://github.com/pokitpeng/sealos-k8s/releases) 下载 `linux/amd64` 或 `linux/arm64` 预编译压缩包（内含 `sealos`、`sealctl`、`image-cri-shim`、`lvscare` 四个可执行文件）：
+
+### Linux `amd64`
+
+```bash
+CLI_VER="v5.2.0-sk.1"
+curl -fsSLO "https://github.com/pokitpeng/sealos-k8s/releases/download/${CLI_VER}/sealos_${CLI_VER}_linux_amd64.tar.gz"
+curl -fsSLO "https://github.com/pokitpeng/sealos-k8s/releases/download/${CLI_VER}/sealos_${CLI_VER}_checksums.txt"
+
+# 校验 SHA256
+sha256sum --ignore-missing -c "sealos_${CLI_VER}_checksums.txt"
+
+# 解压并安装到 /usr/local/bin
+sudo tar -xzf "sealos_${CLI_VER}_linux_amd64.tar.gz" -C /usr/local/bin sealos
+sealos version
+```
+
+### Linux `arm64`
+
+```bash
+CLI_VER="v5.2.0-sk.1"
+curl -fsSLO "https://github.com/pokitpeng/sealos-k8s/releases/download/${CLI_VER}/sealos_${CLI_VER}_linux_arm64.tar.gz"
+curl -fsSLO "https://github.com/pokitpeng/sealos-k8s/releases/download/${CLI_VER}/sealos_${CLI_VER}_checksums.txt"
+
+# 校验 SHA256
+sha256sum --ignore-missing -c "sealos_${CLI_VER}_checksums.txt"
+
+# 解压并安装到 /usr/local/bin
+sudo tar -xzf "sealos_${CLI_VER}_linux_arm64.tar.gz" -C /usr/local/bin sealos
+sealos version
+```
+
+> 如需在离线节点单独使用 `sealctl`、`image-cri-shim` 或 `lvscare`，可去掉 `tar` 命令末尾的 `sealos` 参数，将压缩包内全部 4 个二进制解压安装。
 
 ---
 
@@ -73,12 +113,12 @@ ghcr.io/pokitpeng/sealos-k8s
 
 ### 多架构集群镜像标签
 
-- `ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.36.8`（以及 `v1.36.8-v5.2.0`）
-- `ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.35.12`（以及 `v1.35.12-v5.2.0`）
-- `ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.34.13`（以及 `v1.34.13-v5.2.0`）
-- `ghcr.io/pokitpeng/sealos-k8s/lvscare:v5.2.0`
+- `ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.36.8`（以及 `v1.36.8-v5.2.0-sk.1`）
+- `ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.35.12`（以及 `v1.35.12-v5.2.0-sk.1`）
+- `ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.34.13`（以及 `v1.34.13-v5.2.0-sk.1`）
+- `ghcr.io/pokitpeng/sealos-k8s/lvscare:v5.2.0-sk.1`（稳定版及 `-sk.<N>` 衍生版同步更新 `lvscare:latest`）
 
-> 生产集群建议锁定带 CLI 版本后缀的不可变 Kubernetes 镜像 tag（如 `ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.36.8-v5.2.0`），避免浮动标签受后续发布影响。
+> 生产集群建议锁定带 CLI 版本后缀的不可变 Kubernetes 镜像 tag（如 `ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.36.8-v5.2.0-sk.1`），避免浮动标签受后续发布影响；已发布的 `v1.34.13` / `v1.35.12` / `v1.36.8` 集群镜像均可直接使用 `v5.2.0-sk.1` CLI 部署。
 
 ### 使用示例（离线/在线部署集群）
 
@@ -123,7 +163,10 @@ sudo ./scripts/build-rootfs.sh --minor v1.36 --arch amd64 --push
 
 ### GitHub Actions 流水线（`.github/workflows/`）
 
-- **[`ci-cli.yml`](./.github/workflows/ci-cli.yml)**：PR 与 `push main` 仅执行 `go vet`、`go test -race` 与双架构 CLI 编译校验，不再覆盖推送 `lvscare` 镜像；发布新版本多架构 `ghcr.io/pokitpeng/sealos-k8s/lvscare` 需通过打 Git Tag（`v*`）或手动触发 `workflow_dispatch`（启用 `publish_lvscare`），默认禁止覆盖 GHCR 中已存在的同名版本 tag（如需显式覆盖，仅限 `workflow_dispatch` 手动勾选 `allow_overwrite=true`）。
+- **[`ci-cli.yml`](./.github/workflows/ci-cli.yml)**：PR 与 `push main` 仅执行 `go vet`、`go test -race` 与双架构 CLI 编译校验，不会覆盖推送发布产物；当推送 Git Tag（`v*`）或手动触发 `workflow_dispatch` 时，按开关自动执行：
+  - `publish-lvscare`（`publish_lvscare`，默认 `true`）：构建并推送多架构 `ghcr.io/pokitpeng/sealos-k8s/lvscare:<cli_version>`（对正式版及 `-sk.<N>` 衍生版同步更新 `latest`）。
+  - `publish-release`（`publish_release`，默认 `true`）：打包并自动发布 GitHub Releases 资产（`sealos_<ver>_linux_amd64.tar.gz`、`sealos_<ver>_linux_arm64.tar.gz` 及 `sealos_<ver>_checksums.txt`），供用户免登录直接下载。
+  - 两个发布 Job 均内置 fail-closed 防覆盖保护，默认禁止覆盖 GHCR 中已存在的同名版本 tag 或已存在的 GitHub Release 资产（如需显式覆盖，仅限 `workflow_dispatch` 手动勾选 `allow_overwrite=true`）。
 - **[`build-k8s-images.yml`](./.github/workflows/build-k8s-images.yml)**：支持 `workflow_dispatch` 选择 `v1.34` / `v1.35` / `v1.36` / `all`，提供 `dry_run` 与可选 `smoke_test` 开关，自动完成版本解析、CLI/lvscare 准备、双架构 rootfs 并行构建与多架构 manifest 发布至 `ghcr.io/pokitpeng/sealos-k8s/kubernetes`。
 
 ---
@@ -134,7 +177,7 @@ sudo ./scripts/build-rootfs.sh --minor v1.36 --arch amd64 --push
 sealos-k8s/
 ├── .github/
 │   └── workflows/
-│       ├── ci-cli.yml              # CLI vet/test、二进制构建与 multi-arch lvscare 发布
+│       ├── ci-cli.yml              # CLI vet/test、双架构构建、lvscare 镜像与 GitHub Releases 发布
 │       └── build-k8s-images.yml    # K8s v1.34~v1.36 双架构 rootfs 构建与 manifest 推送
 ├── addons/                         # 常用集群插件离线镜像定义（预留）
 ├── cli/                            # Sealos 集群生命周期 CLI（源自 labring/sealos@v5.2.0 lifecycle/）

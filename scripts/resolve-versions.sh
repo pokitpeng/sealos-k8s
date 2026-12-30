@@ -95,8 +95,10 @@ with open(versions_file, "r", encoding="utf-8") as f:
     data = yaml.safe_load(f)
 
 registry_primary = data["registry"]["primary"]
-cli_version = data["sealos_cli"]["baseline_version"]
-lvscare_repo = data["sealos_cli"].get("lvscare_image_repo", "lvscare")
+sealos_cli = data["sealos_cli"]
+cli_baseline_version = sealos_cli["baseline_version"]
+cli_version = str(sealos_cli.get("release_version") or "").strip() or cli_baseline_version
+lvscare_repo = sealos_cli.get("lvscare_image_repo", "lvscare")
 all_archs = list(data.get("architectures", ["amd64", "arm64"]))
 
 if req_arch == "all":
@@ -147,6 +149,7 @@ if out_format == "json":
         "updated_at": data.get("updated_at", ""),
         "registry_primary": registry_primary,
         "cli_version": cli_version,
+        "cli_baseline_version": cli_baseline_version,
         "lvscare_image": f"{registry_primary}/{lvscare_repo}:{cli_version}",
         "architectures": selected_archs,
         "runtime": {
@@ -187,6 +190,7 @@ elif out_format == "env":
     env_vars = {
         "REGISTRY_PRIMARY": registry_primary,
         "CLI_VERSION": cli_version,
+        "CLI_BASELINE_VERSION": cli_baseline_version,
         "LVSCARE_IMAGE": f"{registry_primary}/{lvscare_repo}:{cli_version}",
         "K8S_MINOR": rel["minor"],
         "K8S_VERSION": rel["k8s_version"],

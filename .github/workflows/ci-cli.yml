@@ -25,12 +25,16 @@ on:
         description: "Build and push multi-arch lvscare image to GHCR"
         type: boolean
         default: true
+      publish_release:
+        description: "Create/update GitHub Release with linux amd64/arm64 CLI tarballs"
+        type: boolean
+        default: true
       allow_overwrite:
-        description: "Allow overwriting an existing lvscare version tag in GHCR"
+        description: "Allow overwriting an existing lvscare version tag in GHCR or GitHub Release assets"
         type: boolean
         default: false
       cli_version_override:
-        description: "Optional version tag override (defaults to versions.yaml sealos_cli.baseline_version)"
+        description: "Optional version tag override (defaults to versions.yaml sealos_cli.release_version)"
         type: string
         default: ""
 
@@ -108,8 +112,8 @@ jobs:
           else
             cli_ver="$(./scripts/resolve-versions.sh --format json | python3 -c 'import json,sys; print(json.load(sys.stdin)["cli_version"])')"
           fi
-          if [[ ! "${cli_ver}" =~ ^[A-Za-z0-9._-]+$ ]]; then
-            echo "::error::Invalid cli_version '${cli_ver}': must match ^[A-Za-z0-9._-]+$."
+          if [[ ! "${cli_ver}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+            echo "::error::Invalid cli_version '${cli_ver}': must match ^[A-Za-z0-9][A-Za-z0-9._-]*$."
             exit 1
           fi
           echo "cli_version=${cli_ver}" >> "$GITHUB_OUTPUT"
@@ -155,8 +159,8 @@ jobs:
           else
             cli_ver="$(./scripts/resolve-versions.sh --format json | python3 -c 'import json,sys; print(json.load(sys.stdin)["cli_version"])')"
           fi
-          if [[ ! "${cli_ver}" =~ ^[A-Za-z0-9._-]+$ ]]; then
-            echo "::error::Invalid cli_version '${cli_ver}': must match ^[A-Za-z0-9._-]+$."
+          if [[ ! "${cli_ver}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+            echo "::error::Invalid cli_version '${cli_ver}': must match ^[A-Za-z0-9][A-Za-z0-9._-]*$."
             exit 1
           fi
           version_tag="${registry_primary}/lvscare:${cli_ver}"
@@ -165,7 +169,7 @@ jobs:
           echo "version_tag=${version_tag}" >> "$GITHUB_OUTPUT"
 
           tags="${version_tag}"
-          if [[ -z "${CLI_VERSION_OVERRIDE}" && "${cli_ver}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+          if [[ -z "${CLI_VERSION_OVERRIDE}" && "${cli_ver}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-sk\.[0-9]+)?$ ]]; then
             tags="${tags}"$'\n'"${registry_primary}/lvscare:latest"
           fi
           {
@@ -238,3 +242,192 @@ jobs:
           tags: ${{ steps.meta.outputs.tags }}
           labels: |
             org.opencontainers.image.source=https://github.com/pokitpeng/sealos-k8s
+
+  publish-release:
+    name: Publish GitHub Release (CLI Tarballs)
+    needs: build-binaries
+    if: >-
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
+      (github.event_name == 'workflow_dispatch' && inputs.publish_release)
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release metadata
+        id: meta
+        env:
+          CLI_VERSION_OVERRIDE: ${{ inputs.cli_version_override }}
+        run: |
+          meta_json="$(./scripts/resolve-versions.sh --format json)"
+          registry_primary="$(printf '%s' "${meta_json}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["registry_primary"])')"
+          cli_baseline_ver="$(printf '%s' "${meta_json}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["cli_baseline_version"])')"
+          if [[ -n "${CLI_VERSION_OVERRIDE}" ]]; then
+            cli_ver="${CLI_VERSION_OVERRIDE}"
+          elif [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            cli_ver="${GITHUB_REF_NAME}"
+          else
+            cli_ver="$(printf '%s' "${meta_json}" | python3 -c 'import json,sys; print(json.load(sys.stdin)["cli_version"])')"
+          fi
+          if [[ ! "${cli_ver}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+            echo "::error::Invalid cli_version '${cli_ver}': must match ^[A-Za-z0-9][A-Za-z0-9._-]*$."
+            exit 1
+          fi
+          echo "registry_primary=${registry_primary}" >> "$GITHUB_OUTPUT"
+          echo "cli_version=${cli_ver}" >> "$GITHUB_OUTPUT"
+          echo "cli_baseline_version=${cli_baseline_ver}" >> "$GITHUB_OUTPUT"
+
+      - name: Download built CLI artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: cli-linux-*
+          path: _output/bin
+
+      - name: Package CLI tarballs and checksums
+        env:
+          CLI_VERSION: ${{ steps.meta.outputs.cli_version }}
+        run: |
+          mkdir -p _output/release
+          for arch in amd64 arm64; do
+            stage_dir="_output/release/stage/${arch}"
+            mkdir -p "${stage_dir}"
+            for bin in sealos sealctl image-cri-shim lvscare; do
+              src="_output/bin/cli-linux-${arch}/${bin}"
+              if [[ ! -f "${src}" ]]; then
+                echo "::error::Missing built CLI binary: ${src}"
+                exit 1
+              fi
+              install -m 0755 "${src}" "${stage_dir}/${bin}"
+            done
+            tar -C "${stage_dir}" -czf "_output/release/sealos_${CLI_VERSION}_linux_${arch}.tar.gz" \
+              sealos sealctl image-cri-shim lvscare
+          done
+          (
+            cd _output/release
+            sha256sum \
+              "sealos_${CLI_VERSION}_linux_amd64.tar.gz" \
+              "sealos_${CLI_VERSION}_linux_arm64.tar.gz" \
+              > "sealos_${CLI_VERSION}_checksums.txt"
+          )
+          ls -lh _output/release/sealos_"${CLI_VERSION}"_*
+          cat "_output/release/sealos_${CLI_VERSION}_checksums.txt"
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CLI_VERSION: ${{ steps.meta.outputs.cli_version }}
+          CLI_BASELINE_VERSION: ${{ steps.meta.outputs.cli_baseline_version }}
+          CLI_VERSION_OVERRIDE: ${{ inputs.cli_version_override }}
+          REGISTRY_PRIMARY: ${{ steps.meta.outputs.registry_primary }}
+          ALLOW_OVERWRITE: ${{ inputs.allow_overwrite }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          amd64_tar="_output/release/sealos_${CLI_VERSION}_linux_amd64.tar.gz"
+          arm64_tar="_output/release/sealos_${CLI_VERSION}_linux_arm64.tar.gz"
+          checksums="_output/release/sealos_${CLI_VERSION}_checksums.txt"
+
+          rc=0
+          view_out="$(gh release view "${CLI_VERSION}" --repo "${GITHUB_REPOSITORY}" 2>&1)" || rc=$?
+          if [[ "${rc}" -eq 0 ]]; then
+            if [[ "${ALLOW_OVERWRITE}" != "true" ]]; then
+              echo "::error::GitHub Release '${CLI_VERSION}' already exists. Bump sealos_cli.release_version in versions.yaml, or re-run workflow_dispatch with allow_overwrite=true."
+              exit 1
+            fi
+            echo "Warning: allow_overwrite=true; uploading and overwriting assets on existing Release '${CLI_VERSION}'."
+            gh release upload "${CLI_VERSION}" \
+              "${amd64_tar}" \
+              "${arm64_tar}" \
+              "${checksums}" \
+              --clobber \
+              --repo "${GITHUB_REPOSITORY}"
+          elif echo "${view_out}" | grep -qiE 'release not found'; then
+            notes_file="_output/release/release-notes.md"
+            python3 - "${notes_file}" <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+
+          meta = json.loads(
+              subprocess.check_output(
+                  ["./scripts/resolve-versions.sh", "--format", "json"], text=True
+              )
+          )
+          cli_ver = os.environ["CLI_VERSION"]
+          baseline = os.environ["CLI_BASELINE_VERSION"]
+          registry = os.environ["REGISTRY_PRIMARY"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+          k8s_tags = " / ".join(
+              f"`{registry}/kubernetes:{r['image_tag']}`"
+              for r in meta.get("releases", [])
+          )
+
+          notes = f"""## Sealos CLI {cli_ver}
+
+          > **说明**：本版本为 `sealos-k8s` 独立社区维护的衍生发行版（版本号格式 `v<上游基线>-sk.<N>`），基于 [`labring/sealos@{baseline}`](https://github.com/labring/sealos)（`lifecycle/`）构建并补齐 `containerd 2.x`（`version = 3`）`cgroup driver` 解析适配，与官方 `labring` 组织无隶属关系。
+
+          ### 包含组件（`linux/amd64` & `linux/arm64`）
+
+          每个压缩包内直接包含以下 4 个可执行文件（权限 `0755`）：
+          - `sealos`
+          - `sealctl`
+          - `image-cri-shim`
+          - `lvscare`
+
+          ### 下载与 SHA256 校验
+
+          ```bash
+          # 以 linux/amd64 为例（arm64 将 amd64 替换为 arm64）
+          curl -fsSLO "https://github.com/{repo}/releases/download/{cli_ver}/sealos_{cli_ver}_linux_amd64.tar.gz"
+          curl -fsSLO "https://github.com/{repo}/releases/download/{cli_ver}/sealos_{cli_ver}_checksums.txt"
+          sha256sum --ignore-missing -c "sealos_{cli_ver}_checksums.txt"
+          ```
+
+          ### 关联 GHCR 镜像
+
+          - `lvscare` 多架构镜像：`{registry}/lvscare:{cli_ver}`
+          - 可直接配合部署的 Kubernetes 离线集群镜像：{k8s_tags}
+
+          ### 许可证声明
+
+          本发行版二进制受根目录 `LICENSE.md`（Sealos Sustainable Use License v1.0）约束，仅限内部业务或个人非商业使用。
+          """
+
+          with open(sys.argv[1], "w", encoding="utf-8") as f:
+              f.write(notes.strip() + "\n")
+          PY
+
+            create_args=(
+              "${CLI_VERSION}"
+              "${amd64_tar}"
+              "${arm64_tar}"
+              "${checksums}"
+              --repo "${GITHUB_REPOSITORY}"
+              --title "Sealos CLI ${CLI_VERSION}"
+              --notes-file "${notes_file}"
+            )
+            if [[ -z "${CLI_VERSION_OVERRIDE}" && "${CLI_VERSION}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-sk\.[0-9]+)?$ ]]; then
+              create_args+=(--latest)
+            else
+              create_args+=(--latest=false)
+            fi
+            if [[ "${CLI_VERSION,,}" =~ -(alpha|beta|rc) ]]; then
+              create_args+=(--prerelease)
+            fi
+            if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+              tag_rc=0
+              git ls-remote --exit-code --tags origin "refs/tags/${CLI_VERSION}" >/dev/null 2>&1 || tag_rc=$?
+              if [[ "${tag_rc}" -eq 2 ]]; then
+                create_args+=(--target "${GITHUB_SHA}")
+              elif [[ "${tag_rc}" -ne 0 ]]; then
+                echo "::error::Failed to check whether tag '${CLI_VERSION}' exists on origin (exit code ${tag_rc}); refusing to create Release (fail-closed)."
+                exit 1
+              fi
+            fi
+            gh release create "${create_args[@]}"
+          else
+            echo "::error::Failed to query GitHub Release '${CLI_VERSION}' (exit code ${rc}); refusing to publish (fail-closed). Output: ${view_out}"
+            exit 1
+          fi

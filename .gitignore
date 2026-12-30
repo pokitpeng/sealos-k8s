@@ -6,6 +6,8 @@ out/
 _output/
 artifacts/
 *.tar
+!cli/pkg/sreg/buildimage/test/testregistrytar/images/skopeo/config_main.tar
+!cli/pkg/sreg/registry/save/testregistrytar/images/skopeo/config_main.tar
 *.tar.gz
 *.tgz
 *.oci
@@ -40,7 +42,7 @@ coverage.*
 *.pfx
 *.jks
 *kubeconfig*
-kubeconfig
+!*kubeconfig*.go
 admin.conf
 super-admin.conf
 .kube/

@@ -78,6 +78,8 @@ ghcr.io/pokitpeng/sealos-k8s
 - `ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.34.13`（以及 `v1.34.13-v5.2.0`）
 - `ghcr.io/pokitpeng/sealos-k8s/lvscare:v5.2.0`
 
+> 生产集群建议锁定带 CLI 版本后缀的不可变 Kubernetes 镜像 tag（如 `ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.36.8-v5.2.0`），避免浮动标签受后续发布影响。
+
 ### 使用示例（离线/在线部署集群）
 
 ```bash
@@ -121,7 +123,7 @@ sudo ./scripts/build-rootfs.sh --minor v1.36 --arch amd64 --push
 
 ### GitHub Actions 流水线（`.github/workflows/`）
 
-- **[`ci-cli.yml`](./.github/workflows/ci-cli.yml)**：PR / `main` 推送自动执行 `go vet`、`go test -race` 与双架构 CLI 编译；在 `main`、tag 或手动触发时构建并推送多架构 `ghcr.io/pokitpeng/sealos-k8s/lvscare`。
+- **[`ci-cli.yml`](./.github/workflows/ci-cli.yml)**：PR 与 `push main` 仅执行 `go vet`、`go test -race` 与双架构 CLI 编译校验，不再覆盖推送 `lvscare` 镜像；发布新版本多架构 `ghcr.io/pokitpeng/sealos-k8s/lvscare` 需通过打 Git Tag（`v*`）或手动触发 `workflow_dispatch`（启用 `publish_lvscare`），默认禁止覆盖 GHCR 中已存在的同名版本 tag（如需显式覆盖，仅限 `workflow_dispatch` 手动勾选 `allow_overwrite=true`）。
 - **[`build-k8s-images.yml`](./.github/workflows/build-k8s-images.yml)**：支持 `workflow_dispatch` 选择 `v1.34` / `v1.35` / `v1.36` / `all`，提供 `dry_run` 与可选 `smoke_test` 开关，自动完成版本解析、CLI/lvscare 准备、双架构 rootfs 并行构建与多架构 manifest 发布至 `ghcr.io/pokitpeng/sealos-k8s/kubernetes`。
 
 ---

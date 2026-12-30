@@ -25,6 +25,10 @@ on:
         description: "Build and push multi-arch lvscare image to GHCR"
         type: boolean
         default: true
+      allow_overwrite:
+        description: "Allow overwriting an existing lvscare version tag in GHCR"
+        type: boolean
+        default: false
       cli_version_override:
         description: "Optional version tag override (defaults to versions.yaml sealos_cli.baseline_version)"
         type: string
@@ -104,6 +108,10 @@ jobs:
           else
             cli_ver="$(./scripts/resolve-versions.sh --format json | python3 -c 'import json,sys; print(json.load(sys.stdin)["cli_version"])')"
           fi
+          if [[ ! "${cli_ver}" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::Invalid cli_version '${cli_ver}': must match ^[A-Za-z0-9._-]+$."
+            exit 1
+          fi
           echo "cli_version=${cli_ver}" >> "$GITHUB_OUTPUT"
 
       - name: Build CLI binaries
@@ -124,7 +132,7 @@ jobs:
     name: Publish Multi-Arch lvscare Image
     needs: build-binaries
     if: >-
-      github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) ||
+      (github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')) ||
       (github.event_name == 'workflow_dispatch' && inputs.publish_lvscare)
     permissions:
       contents: read
@@ -147,10 +155,16 @@ jobs:
           else
             cli_ver="$(./scripts/resolve-versions.sh --format json | python3 -c 'import json,sys; print(json.load(sys.stdin)["cli_version"])')"
           fi
+          if [[ ! "${cli_ver}" =~ ^[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::Invalid cli_version '${cli_ver}': must match ^[A-Za-z0-9._-]+$."
+            exit 1
+          fi
+          version_tag="${registry_primary}/lvscare:${cli_ver}"
           echo "registry_primary=${registry_primary}" >> "$GITHUB_OUTPUT"
           echo "cli_version=${cli_ver}" >> "$GITHUB_OUTPUT"
+          echo "version_tag=${version_tag}" >> "$GITHUB_OUTPUT"
 
-          tags="${registry_primary}/lvscare:${cli_ver}"
+          tags="${version_tag}"
           if [[ -z "${CLI_VERSION_OVERRIDE}" && "${cli_ver}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             tags="${tags}"$'\n'"${registry_primary}/lvscare:latest"
           fi
@@ -192,6 +206,27 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Guard against overwriting existing lvscare tag
+        env:
+          LVSCARE_TAG: ${{ steps.meta.outputs.version_tag }}
+          ALLOW_OVERWRITE: ${{ inputs.allow_overwrite }}
+        run: |
+          if [[ "${ALLOW_OVERWRITE}" == "true" ]]; then
+            echo "Warning: allow_overwrite=true; skipping existing tag guard for '${LVSCARE_TAG}'."
+            exit 0
+          fi
+          rc=0
+          out="$(docker manifest inspect "${LVSCARE_TAG}" 2>&1)" || rc=$?
+          if [[ "${rc}" -eq 0 ]]; then
+            echo "::error::Target lvscare image tag '${LVSCARE_TAG}' already exists in GHCR. Please bump the version first, or manually re-run workflow_dispatch with allow_overwrite=true."
+            exit 1
+          elif echo "${out}" | grep -qiE 'manifest unknown|no such manifest|name unknown|not found|404'; then
+            echo "Target tag '${LVSCARE_TAG}' does not exist yet; safe to publish."
+          else
+            echo "::error::Failed to inspect '${LVSCARE_TAG}' (exit code ${rc}); refusing to publish (fail-closed). Output: ${out}"
+            exit 1
+          fi
 
       - name: Build and push multi-arch lvscare image
         uses: docker/build-push-action@v6

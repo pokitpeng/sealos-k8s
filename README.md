@@ -14,8 +14,8 @@
 为此，本项目采用 **Monorepo 一体化维护模式（路线 B）**：
 
 - 统一收编集群交付工具（`sealos` 生命周期子系统）、离线根文件系统镜像（rootfs）、常用集群插件与版本清单。
-- 精简历史包袱，**仅保留 `containerd` 运行时（面向 `containerd 2.x` 与 `cgroup v2`）及现代 Kubernetes 版本**，不再维护 Docker/CRI-Dockerd 及历史陈旧版本。
-- 持续跟进 **Kubernetes `v1.34+`**，首批覆盖 `v1.34`、`v1.35`、`v1.36`。
+- 精简历史包袱，**仅保留 `containerd 2.x`（`version = 3` 配置 + `cgroup v2`）及现代 Kubernetes 版本**，不再维护 Docker/CRI-Dockerd 及历史陈旧版本。
+- 持续跟进 **Kubernetes `v1.34+`**，首批覆盖 `v1.34`、`v1.35`、`v1.36`，并直接从官方上游源拉取二进制，彻底消除对废弃 `ghcr.io/labring-actions/cache` 的依赖。
 
 ---
 
@@ -23,9 +23,9 @@
 
 | 本仓目录 / 文件 | 对应上游官方仓库 | 同步基线与维护关系 | 上游许可协议 |
 | --- | --- | --- | --- |
-| `cli/` | [`labring/sealos`](https://github.com/labring/sealos)（`lifecycle/` 子目录） | 基线标签 `v5.2.0`；后续以 `sparse-checkout` 引入 `lifecycle/` 并在本仓按需做现代 K8s / 容器运行时适配 | **Sealos Sustainable Use License v1.0**（见根目录 [`LICENSE.md`](./LICENSE.md)） |
-| `rootfs/` | [`labring-actions/runtime`](https://github.com/labring-actions/runtime) | 借鉴并重构其 `kubernetes`、`containerd`、`registry` 集群镜像构建定义；精简仅保留 `containerd` 与现代 K8s 版本 | **Apache License 2.0**（见根目录 [`LICENSE-APACHE-2.0`](./LICENSE-APACHE-2.0)） |
-| `scripts/` & `versions.yaml` | [`labring-actions/cache`](https://github.com/labring-actions/cache) | **替代**原有跨仓 GHCR 缓存同步链路，改为由本仓 `versions.yaml` 统一声明版本清单、拉取上游二进制并触发构建 | 本仓原创/重构脚本遵循 **Apache License 2.0**（[`LICENSE-APACHE-2.0`](./LICENSE-APACHE-2.0)） |
+| `cli/` | [`labring/sealos`](https://github.com/labring/sealos)（`lifecycle/` 子目录） | 已以 `sparse-checkout` 引入 `v5.2.0`（`dd56f304`），并补齐 `containerd 2.x` cgroup driver 解析适配（详见 [`cli/UPSTREAM.md`](./cli/UPSTREAM.md)） | **Sealos Sustainable Use License v1.0**（见根目录 [`LICENSE.md`](./LICENSE.md)） |
+| `rootfs/` | [`labring-actions/runtime`](https://github.com/labring-actions/runtime) | 已迁入精简版 `containerd/`、`k8s/`、`registry/`，升级至 `containerd 2.x` `version = 3`、`certs.d` Basic Auth 与 K8s `v1.34+` kubelet drop-in | **Apache License 2.0**（见根目录 [`LICENSE-APACHE-2.0`](./LICENSE-APACHE-2.0)） |
+| `scripts/` & `versions.yaml` | [`labring-actions/cache`](https://github.com/labring-actions/cache) | **替代**原有跨仓 GHCR 缓存同步链路，由 `versions.yaml` 统一声明锁定版本并直接从 `dl.k8s.io` 与 GitHub Releases 拉取官方静态资产 | 本仓原创/重构脚本遵循 **Apache License 2.0**（[`LICENSE-APACHE-2.0`](./LICENSE-APACHE-2.0)） |
 | `addons/` | [`labring-actions/cluster-image`](https://github.com/labring-actions/cluster-image) | 按需保留常用集群插件（如 CNI、Ingress、Storage、Metrics 等）的离线集群镜像定义 | **Apache License 2.0**（见根目录 [`LICENSE-APACHE-2.0`](./LICENSE-APACHE-2.0)） |
 
 ---
@@ -48,24 +48,22 @@
 
 ---
 
-## 首批目标版本矩阵
+## 首批锁定版本矩阵
 
-版本信息统一由根目录 [`versions.yaml`](./versions.yaml) 管理（上游最新稳定补丁版本核对日期：`2026-12-30`，数据来源：`https://dl.k8s.io/release/stable-1.{34,35,36}.txt`）：
+版本信息统一由根目录 [`versions.yaml`](./versions.yaml) 管理（上游版本与官方下载资产 URL 核对日期：`2026-12-30`）：
 
-| Kubernetes 小版本 | 当前锁定目标补丁 | 定位与运行时要求 | 支持架构 |
-| --- | --- | --- | --- |
-| `v1.34` | `v1.34.13` | 过渡版本，统一采用 `containerd 2.x` + `cgroup v2`（注：承接官方 `v1.33.x`，上游已于 2026-10-27 EOL，按需提供过渡交付） | `linux/amd64`, `linux/arm64` |
-| `v1.35` | `v1.35.12` | 上游维护期版本，统一采用 `containerd 2.x` + `cgroup v2` | `linux/amd64`, `linux/arm64` |
-| `v1.36` | `v1.36.8` | 活跃维护主线版本，统一采用 `containerd 2.x` + `cgroup v2` | `linux/amd64`, `linux/arm64` |
+| Kubernetes 小版本 | 锁定补丁版本 | 对应 `crictl` | 运行时栈 | 支持架构 |
+| --- | --- | --- | --- | --- |
+| `v1.34` | `v1.34.13` | `v1.34.0` | `containerd v2.4.4` + `runc v1.6.1` + `registry v2.8.3`（`cgroup v2`） | `linux/amd64`, `linux/arm64` |
+| `v1.35` | `v1.35.12` | `v1.35.0` | `containerd v2.4.4` + `runc v1.6.1` + `registry v2.8.3`（`cgroup v2`） | `linux/amd64`, `linux/arm64` |
+| `v1.36` | `v1.36.8` | `v1.36.0` | `containerd v2.4.4` + `runc v1.6.1` + `registry v2.8.3`（`cgroup v2`） | `linux/amd64`, `linux/arm64` |
 
-**CLI 与运行时基线**：
-
-- **Sealos CLI（`cli/`）**：基线 `labring/sealos@v5.2.0`（`lifecycle/`）。
-- **容器运行时（`rootfs/containerd/`）**：统一采用 **`containerd 2.x`**（适配 Kubernetes `v1.35+` 与 `cgroup v2` / `systemd` cgroup 驱动），配套 `runc`、`crictl` 及离线 `registry`（具体锁定版本详见 [`versions.yaml`](./versions.yaml) 并在后续构建阶段完成集成验证）。
+- **Sealos CLI（`cli/`）**：基线 `labring/sealos@v5.2.0`（`sealos`、`sealctl`、`image-cri-shim`、`lvscare`）。
+- **控制面与 `pause` 镜像**：构建 rootfs 时自动通过对应版本 `kubeadm config images list --kubernetes-version=vX.Y.Z` 解析生成 `images/shim/DefaultImageList` 与 `sandboxImage`。
 
 ---
 
-## 默认推荐镜像仓库
+## 镜像仓库与使用示例
 
 本仓库默认主推镜像仓库为 GitHub Container Registry：
 
@@ -73,13 +71,58 @@
 ghcr.io/pokitpeng/sealos-k8s
 ```
 
-例如后续产物命名规划（示例）：
+### 多架构集群镜像标签
 
-- `ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.36.8`
-- `ghcr.io/pokitpeng/sealos-k8s/containerd:v2.x`（待锁定具体版本）
-- `ghcr.io/pokitpeng/sealos-k8s/registry:<tag>`（`v2.8.x` / `v3.x` 待兼容验证后锁定）
+- `ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.36.8`（以及 `v1.36.8-v5.2.0`）
+- `ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.35.12`（以及 `v1.35.12-v5.2.0`）
+- `ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.34.13`（以及 `v1.34.13-v5.2.0`）
+- `ghcr.io/pokitpeng/sealos-k8s/lvscare:v5.2.0`
 
-同时，[`versions.yaml`](./versions.yaml) 预留了**可选镜像仓库切换与双推配置位**，支持后续在 CI/CD 中按需切换或双推至 Docker Hub、自建 Harbor 或云厂商镜像服务。
+### 使用示例（离线/在线部署集群）
+
+```bash
+# 1. 拉取集群镜像（amd64 / arm64 自动匹配）
+sealos pull ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.36.8
+
+# 2. 部署高可用多节点集群（要求宿主机启用 cgroup v2）
+sealos run ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.36.8 \
+  --masters 192.168.0.2,192.168.0.3,192.168.0.4 \
+  --nodes 192.168.0.5,192.168.0.6 \
+  -p <ssh-password>
+
+# 3. 单节点快速部署
+sealos run ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.36.8 --single
+```
+
+---
+
+## 构建脚本与 CI/CD 流水线
+
+> **算力提示**：请勿在低配开发机直接运行 Go 编译、单元测试或容器镜像打包；请在独立高配构建机或 GitHub Actions 中执行（详见 [`AGENTS.md`](./AGENTS.md)）。
+
+### 本地/构建机脚本（`scripts/`）
+
+```bash
+# 1. 从 versions.yaml 解析版本清单与构建矩阵
+./scripts/resolve-versions.sh --minor all --format json
+./scripts/resolve-versions.sh --minor v1.36 --format env
+
+# 2. 编译 CLI 二进制（输出至 _output/bin/linux_<arch>/）
+./scripts/build-cli.sh --arch amd64
+./scripts/build-cli.sh --arch arm64   # 交叉编译需安装 gcc-aarch64-linux-gnu
+
+# 3. 预览或构建指定架构的 Kubernetes 集群镜像（不依赖 labring-actions/cache）
+./scripts/build-rootfs.sh --minor v1.36 --arch amd64 --dry-run
+sudo ./scripts/build-rootfs.sh --minor v1.36 --arch amd64 --push
+
+# 4. 合并推送 multi-arch manifest（amd64 + arm64）
+./scripts/push-manifest.sh --minor v1.36 --tool buildah
+```
+
+### GitHub Actions 流水线（`.github/workflows/`）
+
+- **[`ci-cli.yml`](./.github/workflows/ci-cli.yml)**：PR / `main` 推送自动执行 `go vet`、`go test -race` 与双架构 CLI 编译；在 `main`、tag 或手动触发时构建并推送多架构 `ghcr.io/pokitpeng/sealos-k8s/lvscare`。
+- **[`build-k8s-images.yml`](./.github/workflows/build-k8s-images.yml)**：支持 `workflow_dispatch` 选择 `v1.34` / `v1.35` / `v1.36` / `all`，提供 `dry_run` 与可选 `smoke_test` 开关，自动完成版本解析、CLI/lvscare 准备、双架构 rootfs 并行构建与多架构 manifest 发布至 `ghcr.io/pokitpeng/sealos-k8s/kubernetes`。
 
 ---
 
@@ -88,37 +131,42 @@ ghcr.io/pokitpeng/sealos-k8s
 ```text
 sealos-k8s/
 ├── .github/
-│   └── workflows/          # GitHub Actions 自动化构建、多架构推送与版本巡检流水线
-├── addons/                 # 常用集群插件离线镜像定义（参考 labring-actions/cluster-image）
-├── cli/                    # Sealos 集群生命周期 CLI（待引入 labring/sealos@v5.2.0 lifecycle/）
-│   └── README.md
-├── rootfs/                 # 离线根文件系统与集群镜像构建目录（参考 labring-actions/runtime）
-│   ├── containerd/         # containerd 2.x + runc + crictl 运行时层
-│   ├── k8s/                # Kubernetes v1.34 / v1.35 / v1.36 集群镜像定义
-│   └── registry/           # 离线内置镜像仓库组件
-├── scripts/                # 统一构建、上游二进制拉取、镜像打包与校验脚本
-├── AGENTS.md               # 仓库级开发、构建资源边界与合规维护规范
-├── LICENSE.md              # Sealos Sustainable Use License v1.0（原样保留）
-├── LICENSE-APACHE-2.0      # Apache License 2.0（原样保留）
-├── README.md               # 项目说明文档
-└── versions.yaml           # 统一版本清单与镜像仓库配置
+│   └── workflows/
+│       ├── ci-cli.yml              # CLI vet/test、二进制构建与 multi-arch lvscare 发布
+│       └── build-k8s-images.yml    # K8s v1.34~v1.36 双架构 rootfs 构建与 manifest 推送
+├── addons/                         # 常用集群插件离线镜像定义（预留）
+├── cli/                            # Sealos 集群生命周期 CLI（源自 labring/sealos@v5.2.0 lifecycle/）
+│   ├── UPSTREAM.md                 # 上游溯源与 Modified Notice 记录
+│   └── ...
+├── rootfs/                         # 离线根文件系统与集群镜像构建目录（改编自 labring-actions/runtime）
+│   ├── containerd/                 # containerd 2.x (version=3) + certs.d Basic Auth + runc
+│   ├── k8s/                        # Kubernetes v1.34~v1.36 kubelet/image-cri-shim/sysctl 模板
+│   └── registry/                   # 离线内置 Distribution v2.8.3 Registry 组件
+├── scripts/
+│   ├── resolve-versions.sh         # 解析 versions.yaml 生成 JSON/Matrix/Env
+│   ├── build-cli.sh                # 构建 sealos / sealctl / image-cri-shim / lvscare
+│   ├── build-rootfs.sh             # 拉取官方上游资产并执行 sealos build
+│   └── push-manifest.sh            # 合并推送 multi-arch manifest
+├── AGENTS.md                       # 仓库级开发、构建资源边界与合规维护规范
+├── LICENSE.md                      # Sealos Sustainable Use License v1.0（原样保留）
+├── LICENSE-APACHE-2.0              # Apache License 2.0（原样保留）
+├── README.md                       # 项目说明文档
+└── versions.yaml                   # 统一版本清单与镜像仓库配置
 ```
 
 ---
 
-## 后续分阶段演进路线
+## 分阶段演进路线
 
-- **Phase 1 — 仓库骨架与规范初始化（当前阶段）**：
+- **Phase 1 — 仓库骨架与规范初始化（已完成）**：
   - 建立 Monorepo 目录结构、上游双许可证合规落盘、`versions.yaml` 清单、`README.md` 与 `AGENTS.md`。
-- **Phase 2 — 收编 `sealos` 生命周期工具（路线 B）**：
-  - 通过 `git sparse-checkout` 引入 `labring/sealos@v5.2.0` 的 `lifecycle/` 至 `cli/`。
-  - 梳理独立 Go 模块构建与依赖清理，并在修改文件中按协议要求添加修改声明。
-- **Phase 3 — 现代运行时与 K8s `v1.34~v1.36` Rootfs 构建**：
-  - 完成 `rootfs/containerd`（`containerd 2.x` + `cgroup v2`）、`rootfs/registry` 与 `rootfs/k8s` 镜像构建脚本。
-  - 锁定 `runc`、`crictl`、`registry` 经过集成测试验证的版本，实现基于 `versions.yaml` 的可复现离线构建。
-- **Phase 4 — 常用插件、自动化 CI/CD 与集群端到端验证**：
+- **Phase 2 — 核心代码迁入、containerd 2.x 适配与自动化流水线（已完成）**：
+  - 通过 `sparse-checkout` 引入 `labring/sealos@v5.2.0` 的 `lifecycle/` 至 `cli/`，核查 `image-cri-shim` 鉴权与 K8s `v1.34~v1.36` 兼容性，并修复 `sealctl cri cgroup-driver` 对 containerd 2.x `version = 3` 的解析。
+  - 迁入精简版 `rootfs/`（`containerd/`、`k8s/`、`registry/`），完成 containerd 2.x `version = 3`、`certs.d` Basic Auth 与 K8s `v1.34~v1.36` kubelet 配置适配。
+  - 锁定 `versions.yaml` 上游组件版本，落地 `scripts/` 统一构建脚本与 `.github/workflows/` 多架构 CI/CD 流水线。
+- **Phase 3 — 常用插件收编与实机端到端验收（规划中）**：
   - 按需迁移常用 `addons/`（如 Cilium/Calico、Helm、Ingress、Local Path 等）。
-  - 落地 GitHub Actions 多架构（`amd64`/`arm64`）镜像构建与 `ghcr.io/pokitpeng/sealos-k8s` 发布，以及远程测试环境端到端装机验证。
+  - 触发 GitHub Actions 正式发布 `v1.34.13`、`v1.35.12`、`v1.36.8` 多架构集群镜像，并在真实多节点 cgroup v2 环境完成端到端装机与升级验证。
 
 ---
 

@@ -1,0 +1,188 @@
+name: CI - Sealos CLI
+
+on:
+  pull_request:
+    paths:
+      - "cli/**"
+      - "scripts/build-cli.sh"
+      - "scripts/resolve-versions.sh"
+      - "versions.yaml"
+      - ".github/workflows/ci-cli.yml"
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+    paths:
+      - "cli/**"
+      - "scripts/build-cli.sh"
+      - "scripts/resolve-versions.sh"
+      - "versions.yaml"
+      - ".github/workflows/ci-cli.yml"
+  workflow_dispatch:
+    inputs:
+      publish_lvscare:
+        description: "Build and push multi-arch lvscare image to GHCR"
+        type: boolean
+        default: true
+      cli_version_override:
+        description: "Optional version tag override (defaults to versions.yaml sealos_cli.baseline_version)"
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  GO_VERSION: "1.23.1"
+
+jobs:
+  vet-and-test:
+    name: Go Vet & Unit Tests
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: |
+            cli/go.sum
+            cli/go.work.sum
+
+      - name: Go vet
+        working-directory: cli
+        run: |
+          TAGS="containers_image_openpgp exclude_graphdriver_devicemapper exclude_graphdriver_btrfs"
+          go vet -tags "${TAGS}" -structtag=false ./pkg/runtime/kubernetes/...
+          go vet -tags "${TAGS}" ./staging/src/github.com/labring/image-cri-shim/pkg/cri/...
+
+      - name: Go unit tests
+        working-directory: cli
+        run: |
+          TAGS="containers_image_openpgp exclude_graphdriver_devicemapper exclude_graphdriver_btrfs"
+          go test -tags "${TAGS}" -vet=off -race -v ./pkg/runtime/kubernetes/...
+          go test -tags "${TAGS}" -race -v ./staging/src/github.com/labring/image-cri-shim/pkg/cri/...
+
+  build-binaries:
+    name: Build CLI (${{ matrix.arch }})
+    needs: vet-and-test
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: |
+            cli/go.sum
+            cli/go.work.sum
+
+      - name: Install cross-compilation toolchain
+        if: matrix.arch == 'arm64'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu
+
+      - name: Resolve CLI version
+        id: ver
+        run: |
+          if [[ -n "${{ inputs.cli_version_override }}" ]]; then
+            cli_ver="${{ inputs.cli_version_override }}"
+          elif [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            cli_ver="${GITHUB_REF_NAME}"
+          else
+            cli_ver="$(./scripts/resolve-versions.sh --format json | python3 -c 'import json,sys; print(json.load(sys.stdin)["cli_version"])')"
+          fi
+          echo "cli_version=${cli_ver}" >> "$GITHUB_OUTPUT"
+
+      - name: Build CLI binaries
+        run: |
+          ./scripts/build-cli.sh --arch "${{ matrix.arch }}" --version "${{ steps.ver.outputs.cli_version }}"
+
+      - name: Upload CLI binaries artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: cli-linux-${{ matrix.arch }}
+          path: _output/bin/linux_${{ matrix.arch }}/
+          retention-days: 7
+
+  publish-lvscare:
+    name: Publish Multi-Arch lvscare Image
+    needs: build-binaries
+    if: >-
+      github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) ||
+      (github.event_name == 'workflow_dispatch' && inputs.publish_lvscare)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve registry and version
+        id: meta
+        run: |
+          registry_primary="$(./scripts/resolve-versions.sh --format json | python3 -c 'import json,sys; print(json.load(sys.stdin)["registry_primary"])')"
+          if [[ -n "${{ inputs.cli_version_override }}" ]]; then
+            cli_ver="${{ inputs.cli_version_override }}"
+          elif [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            cli_ver="${GITHUB_REF_NAME}"
+          else
+            cli_ver="$(./scripts/resolve-versions.sh --format json | python3 -c 'import json,sys; print(json.load(sys.stdin)["cli_version"])')"
+          fi
+          echo "registry_primary=${registry_primary}" >> "$GITHUB_OUTPUT"
+          echo "cli_version=${cli_ver}" >> "$GITHUB_OUTPUT"
+
+      - name: Download built CLI artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: cli-linux-*
+          path: _output/bin
+
+      - name: Prepare lvscare multi-arch build context
+        run: |
+          mkdir -p _output/lvscare-ctx/amd64 _output/lvscare-ctx/arm64
+          install -m 0755 _output/bin/cli-linux-amd64/lvscare _output/lvscare-ctx/amd64/lvscare
+          install -m 0755 _output/bin/cli-linux-arm64/lvscare _output/lvscare-ctx/arm64/lvscare
+          cat > _output/lvscare-ctx/Dockerfile <<'EOF'
+          FROM alpine:3.21
+          ARG TARGETARCH
+          RUN apk add --no-cache ipset iptables
+          COPY ${TARGETARCH}/lvscare /usr/bin/lvscare
+          ENTRYPOINT ["/usr/bin/lvscare"]
+          CMD ["--help"]
+          EOF
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push multi-arch lvscare image
+        uses: docker/build-push-action@v6
+        with:
+          context: _output/lvscare-ctx
+          file: _output/lvscare-ctx/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ${{ steps.meta.outputs.registry_primary }}/lvscare:${{ steps.meta.outputs.cli_version }}
+            ${{ steps.meta.outputs.registry_primary }}/lvscare:latest
+          labels: |
+            org.opencontainers.image.source=https://github.com/pokitpeng/sealos-k8s

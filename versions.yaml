@@ -3,10 +3,10 @@
 # 说明：
 # - 本文件作为 Monorepo 单一事实来源（Single Source of Truth），替代原
 #   labring-actions/cache 跨仓缓存同步链路，驱动 scripts/ 与 GitHub Actions
-#   拉取上游组件并构建离线集群镜像。
-# - 上游版本联网核对日期：2026-12-30
+#   直接从上游官方源拉取组件并构建离线集群镜像。
+# - 上游版本与下载资产 URL 联网核对日期：2026-12-30
 #   * Kubernetes 稳定补丁来源：https://dl.k8s.io/release/stable-1.{34,35,36}.txt
-#   * 运行时最新 Release 来源：对应 GitHub 仓库 releases/latest
+#   * 运行时官方资产来源：GitHub Releases（均已通过 curl HEAD 校验返回 200/302）
 # ------------------------------------------------------------------------------
 
 schema_version: 1
@@ -20,7 +20,7 @@ architectures:
 # 镜像仓库与发布配置
 registry:
   # 默认主推仓库（统一作为镜像仓库前缀，支持通过环境变量或构建参数覆盖）
-  # 镜像完整命名格式：<primary>/<component>:<tag>（例如：<primary>/kubernetes:<tag>）
+  # 镜像完整命名格式：<primary>/<component>:<tag>（例如：<primary>/kubernetes:v1.36.8）
   primary: "ghcr.io/pokitpeng/sealos-k8s"
   # 是否开启多仓库双推（默认关闭，按需在 CI 中开启）
   dual_push: false
@@ -35,78 +35,95 @@ registry:
   #     url: "registry.example.com/sealos-k8s"
   #     enabled: false
 
-# Sealos CLI 基线定义（路线 B：后续以 sparse-checkout 引入 cli/）
+# Sealos CLI 基线定义（路线 B：已以 sparse-checkout 引入 cli/）
 sealos_cli:
   upstream_repo: "https://github.com/labring/sealos"
   upstream_subdir: "lifecycle"
   baseline_version: "v5.2.0"
+  upstream_commit: "dd56f304b8538356e1dceebd741be502aea69c1a"
   local_path: "cli"
+  lvscare_image_repo: "lvscare"
   license: "Sealos-Sustainable-Use-License-1.0"
   notes: >-
-    Phase 2 将基于 labring/sealos@v5.2.0 以 sparse-checkout 引入 lifecycle/；
-    使用与分发严格遵守根目录 LICENSE.md（仅限内部业务或个人非商业使用）。
+    已基于 labring/sealos@v5.2.0 以 sparse-checkout 引入 lifecycle/ 至 cli/，并补齐
+    containerd 2.x (version = 3) cgroup driver 解析适配；使用与分发严格遵守根目录 LICENSE.md
+    （仅限内部业务或个人非商业使用）。
 
-# Kubernetes 首批目标版本（精简仅保留 containerd + 现代版本 v1.34+）
+# Kubernetes 首批目标版本（精简仅保留 containerd 2.x + cgroup v2 + 现代版本 v1.34+）
 # 核对日期：2026-12-30（查询自 dl.k8s.io/release/stable-1.{34,35,36}.txt）
 kubernetes:
+  download_url_template: "https://dl.k8s.io/release/{version}/bin/linux/{arch}/{binary}"
   supported_minors:
     - "v1.34"
     - "v1.35"
     - "v1.36"
   releases:
     - minor: "v1.34"
-      version: "v1.34.13"          # 2026-12-30 查询自 dl.k8s.io/release/stable-1.34.txt
+      version: "v1.34.13"          # 2026-12-30 核对自 dl.k8s.io/release/stable-1.34.txt
       status: "transition"         # 上游已于 2026-10-27 EOL，用于承接官方 v1.33.x 过渡升级
       runtime_profile: "containerd-2x"
       cgroup_version: "v2"
+      crictl_version: "v1.34.0"    # 与 K8s 1.34 对齐的 cri-tools 稳定版
       image_tag: "v1.34.13"
     - minor: "v1.35"
-      version: "v1.35.12"          # 2026-12-30 查询自 dl.k8s.io/release/stable-1.35.txt
+      version: "v1.35.12"          # 2026-12-30 核对自 dl.k8s.io/release/stable-1.35.txt
       status: "maintenance"        # 上游维护期；K8s 1.35+ 全面要求 cgroup v2 与 containerd 2.x
       runtime_profile: "containerd-2x"
       cgroup_version: "v2"
+      crictl_version: "v1.35.0"    # 与 K8s 1.35 对齐的 cri-tools 稳定版
       image_tag: "v1.35.12"
     - minor: "v1.36"
-      version: "v1.36.8"           # 2026-12-30 查询自 dl.k8s.io/release/stable-1.36.txt
+      version: "v1.36.8"           # 2026-12-30 核对自 dl.k8s.io/release/stable-1.36.txt
       status: "active"             # 上游活跃支持主线
       runtime_profile: "containerd-2x"
       cgroup_version: "v2"
+      crictl_version: "v1.36.0"    # 与 K8s 1.36 对齐的 cri-tools 稳定版
       image_tag: "v1.36.8"
 
-# 容器运行时与基础组件清单
-# 说明：
-# - 仅保留 containerd 技术栈，彻底移除 Docker / cri-dockerd。
-# - 上方 kubernetes.releases[*].runtime_profile 中的 "containerd-2x" 对应本段
-#   runtime.containerd（profile: "containerd-2x"，series: "2.x"，cgroup v2 + systemd 驱动），
-#   后续构建脚本应按该映射关系读取 runtime.containerd 配置。
-# - containerd 明确采用 2.x 系列以完整适配 K8s v1.34~v1.36 及纯 cgroup v2（systemd 驱动）。
-# - 以下具体锁定版本当前保留为占位（TBD），附 2026-12-30 上游最新参考版本，
-#   待 Phase 3 rootfs 构建与端到端兼容性验证完成后正式锁定。
+# 容器运行时与基础组件锁定清单（全部已于 2026-12-30 核实上游 Release 资产 URL）
 runtime:
   containerd:
     profile: "containerd-2x"
     series: "2.x"
-    version: "TBD"                 # 待 Phase 3 rootfs 构建测试后锁定
-    upstream_latest_ref: "v2.4.4"  # 2026-12-30 查询自 github.com/containerd/containerd
+    version: "v2.4.4"              # 2026-12-30 锁定：containerd 2.x 稳定版（静态包无外部 libseccomp.so 依赖）
     upstream_repo: "https://github.com/containerd/containerd"
+    # 注意官方资产命名规则：Release Tag 带 v 前缀，tarball 文件名不带 v 前缀
+    asset_url_template: "https://github.com/containerd/containerd/releases/download/{version}/containerd-static-{version_no_v}-linux-{arch}.tar.gz"
     cgroup_version: "v2"
     cgroup_driver: "systemd"
-    notes: "明确采用 containerd 2.x，用于适配 Kubernetes v1.35+ 与 cgroup v2，替换旧版 1.x 配置格式。"
+    config_version: 3
+    notes: "采用官方 containerd-static 静态包 + version = 3 配置，完整适配 Kubernetes v1.34~v1.36 与 cgroup v2。"
 
   runc:
-    version: "TBD"                 # 待 Phase 3 与 containerd 2.x 联动验证后锁定
-    upstream_latest_ref: "v1.6.1"  # 2026-12-30 查询自 github.com/opencontainers/runc
+    version: "v1.6.1"              # 2026-12-30 锁定：opencontainers/runc 稳定版静态二进制
     upstream_repo: "https://github.com/opencontainers/runc"
-    notes: "OCI 容器运行时，需与 containerd 2.x 及目标发行版内核 cgroup v2 兼容。"
+    asset_url_template: "https://github.com/opencontainers/runc/releases/download/{version}/runc.{arch}"
+    notes: "官方静态编译 runc.{arch}，与 containerd 2.4.x 及 cgroup v2 兼容。"
 
   crictl:
-    version: "TBD"                 # 建议按 K8s 次版本对齐（如 v1.34.x/v1.35.x/v1.36.x）或统一锁定
-    upstream_latest_ref: "v1.38.0" # 2026-12-30 查询自 github.com/kubernetes-sigs/cri-tools
+    strategy: "match-k8s-minor"    # 按 kubernetes.releases[*].crictl_version 与各 K8s minor 对齐
+    default_version: "v1.36.0"
     upstream_repo: "https://github.com/kubernetes-sigs/cri-tools"
-    notes: "CRI 调试与运维命令行工具，Phase 3 决定随 K8s 次版本绑定或统一版本打包。"
+    asset_url_template: "https://github.com/kubernetes-sigs/cri-tools/releases/download/{version}/crictl-{version}-linux-{arch}.tar.gz"
+    notes: "按 Kubernetes minor 版本分别锁定 v1.34.0 / v1.35.0 / v1.36.0，避免 CRI API 版本漂移。"
 
   registry:
-    version: "TBD"                 # 待 Phase 3 验证 Distribution v3.x 与 Sealos 离线分发兼容性后锁定
-    upstream_latest_ref: "v3.1.5"  # 2026-12-30 查询自 github.com/distribution/distribution
+    version: "v2.8.3"              # 2026-12-30 锁定：与 rootfs/registry/etc/registry_config.yml.tmpl (v0.1) 完全兼容
     upstream_repo: "https://github.com/distribution/distribution"
-    notes: "离线集群内建 OCI Registry 组件；需验证与 sealos v5.2.0 镜像分发链路的兼容性（v2.8.x vs v3.x）。"
+    # 注意官方资产命名规则：Release Tag 带 v 前缀，tarball 文件名不带 v 且使用下划线分隔
+    asset_url_template: "https://github.com/distribution/distribution/releases/download/{version}/registry_{version_no_v}_linux_{arch}.tar.gz"
+    notes: "离线集群内建 OCI Registry（Distribution v2.8.3），支持 htpasswd 认证与 proxy 配置，与 sealos v5.2.0 完全兼容。"
+
+# 辅助镜像与工具解析策略
+auxiliary:
+  pause_and_control_plane_images:
+    strategy: "kubeadm-config-images-list"
+    command: "kubeadm config images list --kubernetes-version=<k8s_version>"
+    notes: >-
+      构建 rootfs 时自动执行对应版本 kubeadm（宿主机架构）的 `kubeadm config images list`，
+      自动生成 `images/shim/DefaultImageList` 并提取精确的 `pause` 镜像标签写入 `sandboxImage` 环境变量，
+      无需在 versions.yaml 中手工硬编码各控制面镜像和 pause 版本。
+  node_prerequisites:
+    notes: >-
+      离线节点基础工具（如 conntrack、iptables/nftables、socat、ebtables）建议由目标操作系统基础包提供，
+      不再从废弃的 ghcr.io/labring-actions/cache 拷贝未验证二进制；端口检查脚本内置 lsof -> ss 自动回退。

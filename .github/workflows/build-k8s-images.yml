@@ -1,0 +1,259 @@
+name: Build & Publish Kubernetes Cluster Images
+
+on:
+  workflow_dispatch:
+    inputs:
+      k8s_minor:
+        description: "Kubernetes minor version to build"
+        type: choice
+        required: true
+        default: "v1.36"
+        options:
+          - "v1.34"
+          - "v1.35"
+          - "v1.36"
+          - "all"
+      dry_run:
+        description: "Dry run only (validate matrix and build plan without pushing images)"
+        type: boolean
+        default: false
+      smoke_test:
+        description: "Run single-node smoke test on amd64 before pushing (experimental)"
+        type: boolean
+        default: false
+      rebuild_lvscare:
+        description: "Rebuild and push multi-arch lvscare image before building cluster images"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  GO_VERSION: "1.23.1"
+
+jobs:
+  resolve-matrix:
+    name: Resolve Version Matrix
+    runs-on: ubuntu-24.04
+    outputs:
+      build_matrix: ${{ steps.resolve.outputs.build_matrix }}
+      manifest_matrix: ${{ steps.resolve.outputs.manifest_matrix }}
+      registry_primary: ${{ steps.resolve.outputs.registry_primary }}
+      cli_version: ${{ steps.resolve.outputs.cli_version }}
+      lvscare_image: ${{ steps.resolve.outputs.lvscare_image }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve versions from versions.yaml
+        id: resolve
+        run: |
+          build_matrix="$(./scripts/resolve-versions.sh --minor "${{ inputs.k8s_minor }}" --format matrix)"
+          manifest_matrix="$(./scripts/resolve-versions.sh --minor "${{ inputs.k8s_minor }}" --format json | python3 -c 'import json,sys; d=json.load(sys.stdin); print(json.dumps({"include":[{"minor":r["minor"],"k8s_version":r["k8s_version"]} for r in d["releases"]]}, separators=(",",":")))')"
+          registry_primary="$(./scripts/resolve-versions.sh --format json | python3 -c 'import json,sys; print(json.load(sys.stdin)["registry_primary"])')"
+          cli_version="$(./scripts/resolve-versions.sh --format json | python3 -c 'import json,sys; print(json.load(sys.stdin)["cli_version"])')"
+          lvscare_image="$(./scripts/resolve-versions.sh --format json | python3 -c 'import json,sys; print(json.load(sys.stdin)["lvscare_image"])')"
+
+          echo "build_matrix=${build_matrix}" >> "$GITHUB_OUTPUT"
+          echo "manifest_matrix=${manifest_matrix}" >> "$GITHUB_OUTPUT"
+          echo "registry_primary=${registry_primary}" >> "$GITHUB_OUTPUT"
+          echo "cli_version=${cli_version}" >> "$GITHUB_OUTPUT"
+          echo "lvscare_image=${lvscare_image}" >> "$GITHUB_OUTPUT"
+
+          echo "Resolved build matrix: ${build_matrix}"
+          echo "Resolved manifest matrix: ${manifest_matrix}"
+
+  build-cli:
+    name: Build CLI & lvscare (${{ matrix.arch }})
+    needs: resolve-matrix
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache-dependency-path: |
+            cli/go.sum
+            cli/go.work.sum
+
+      - name: Install cross-compilation toolchain
+        if: matrix.arch == 'arm64'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y gcc-aarch64-linux-gnu
+
+      - name: Build CLI binaries
+        run: |
+          ./scripts/build-cli.sh --arch "${{ matrix.arch }}" --version "${{ needs.resolve-matrix.outputs.cli_version }}"
+
+      - name: Upload CLI binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: k8s-cli-linux-${{ matrix.arch }}
+          path: _output/bin/linux_${{ matrix.arch }}/
+          retention-days: 1
+
+  ensure-lvscare:
+    name: Ensure Multi-Arch lvscare Image
+    needs: [resolve-matrix, build-cli]
+    if: ${{ !inputs.dry_run }}
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download built CLI artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: k8s-cli-linux-*
+          path: _output/bin
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check if lvscare image already exists
+        id: check
+        run: |
+          if [[ "${{ inputs.rebuild_lvscare }}" == "true" ]]; then
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          elif docker manifest inspect "${{ needs.resolve-matrix.outputs.lvscare_image }}" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+            echo "Reusing existing ${{ needs.resolve-matrix.outputs.lvscare_image }}"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up QEMU
+        if: steps.check.outputs.exists != 'true'
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        if: steps.check.outputs.exists != 'true'
+        uses: docker/setup-buildx-action@v3
+
+      - name: Prepare lvscare context
+        if: steps.check.outputs.exists != 'true'
+        run: |
+          mkdir -p _output/lvscare-ctx/amd64 _output/lvscare-ctx/arm64
+          install -m 0755 _output/bin/k8s-cli-linux-amd64/lvscare _output/lvscare-ctx/amd64/lvscare
+          install -m 0755 _output/bin/k8s-cli-linux-arm64/lvscare _output/lvscare-ctx/arm64/lvscare
+          cat > _output/lvscare-ctx/Dockerfile <<'EOF'
+          FROM alpine:3.21
+          ARG TARGETARCH
+          RUN apk add --no-cache ipset iptables
+          COPY ${TARGETARCH}/lvscare /usr/bin/lvscare
+          ENTRYPOINT ["/usr/bin/lvscare"]
+          CMD ["--help"]
+          EOF
+
+      - name: Build and push multi-arch lvscare image
+        if: steps.check.outputs.exists != 'true'
+        uses: docker/build-push-action@v6
+        with:
+          context: _output/lvscare-ctx
+          file: _output/lvscare-ctx/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ${{ needs.resolve-matrix.outputs.lvscare_image }}
+            ${{ needs.resolve-matrix.outputs.registry_primary }}/lvscare:latest
+
+  build-rootfs:
+    name: Build Rootfs (${{ matrix.k8s_version }} / ${{ matrix.arch }})
+    needs: [resolve-matrix, build-cli, ensure-lvscare]
+    if: always() && needs.resolve-matrix.result == 'success' && needs.build-cli.result == 'success' && (needs.ensure-lvscare.result == 'success' || needs.ensure-lvscare.result == 'skipped')
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.resolve-matrix.outputs.build_matrix) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download CLI binaries (host amd64 and target arch)
+        uses: actions/download-artifact@v4
+        with:
+          pattern: k8s-cli-linux-*
+          path: _output/bin
+
+      - name: Prepare CLI binary permissions
+        run: |
+          chmod +x _output/bin/k8s-cli-linux-amd64/*
+          chmod +x "_output/bin/k8s-cli-linux-${{ matrix.arch }}"/*
+
+      - name: Log in to GHCR (sealos)
+        if: ${{ !inputs.dry_run }}
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | sudo _output/bin/k8s-cli-linux-amd64/sealos login \
+            --username "${{ github.actor }}" --password-stdin ghcr.io
+
+      - name: Build Kubernetes rootfs image
+        run: |
+          args=(
+            --minor "${{ matrix.minor }}"
+            --arch "${{ matrix.arch }}"
+            --cli-dir "_output/bin/k8s-cli-linux-${{ matrix.arch }}"
+            --host-sealos "_output/bin/k8s-cli-linux-amd64/sealos"
+          )
+          if [[ "${{ inputs.dry_run }}" == "true" ]]; then
+            args+=(--dry-run)
+          elif [[ "${{ inputs.smoke_test }}" != "true" || "${{ matrix.arch }}" != "amd64" ]]; then
+            args+=(--push)
+          fi
+          sudo ./scripts/build-rootfs.sh "${args[@]}"
+
+      - name: Optional single-node smoke test (amd64)
+        if: ${{ !inputs.dry_run && inputs.smoke_test && matrix.arch == 'amd64' }}
+        run: |
+          IMAGE_REF="${{ matrix.registry_primary }}/kubernetes:${{ matrix.image_tag }}-amd64"
+          IMAGE_REF_FULL="${{ matrix.registry_primary }}/kubernetes:${{ matrix.image_tag }}-${{ matrix.cli_version }}-amd64"
+          echo "==> Smoke testing ${IMAGE_REF} on runner host"
+          sudo systemctl stop docker docker.socket containerd || true
+          sudo _output/bin/k8s-cli-linux-amd64/sealos run "${IMAGE_REF}" --single
+          kubectl get nodes -o wide
+          sudo _output/bin/k8s-cli-linux-amd64/sealos reset --force
+          sudo _output/bin/k8s-cli-linux-amd64/sealos push "${IMAGE_REF}"
+          sudo _output/bin/k8s-cli-linux-amd64/sealos push "${IMAGE_REF_FULL}"
+
+  push-manifest:
+    name: Push Multi-Arch Manifest (${{ matrix.k8s_version }})
+    needs: [resolve-matrix, build-rootfs]
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.resolve-matrix.outputs.manifest_matrix) }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install buildah
+        if: ${{ !inputs.dry_run }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y buildah
+
+      - name: Log in to GHCR (buildah)
+        if: ${{ !inputs.dry_run }}
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | buildah login --username "${{ github.actor }}" --password-stdin ghcr.io
+
+      - name: Create and push multi-arch manifests
+        run: |
+          args=(--minor "${{ matrix.minor }}" --tool auto)
+          if [[ "${{ inputs.dry_run }}" == "true" ]]; then
+            args+=(--dry-run)
+          fi
+          ./scripts/push-manifest.sh "${args[@]}"

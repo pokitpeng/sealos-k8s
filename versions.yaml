@@ -40,7 +40,7 @@ sealos_cli:
   upstream_repo: "https://github.com/labring/sealos"
   upstream_subdir: "lifecycle"
   baseline_version: "v5.2.0"
-  release_version: "v5.2.0-sk.2"   # 本仓库衍生发行版本号（格式 v<upstream>-sk.<N>），避免与官方 labring/sealos 版本号冲突
+  release_version: "v0.1.0-rc.1"   # 本仓库独立标准 SemVer 版本号（v0.x.y / v0.x.y-rc.N），不与官方 labring/sealos v5.x 版本号冲突
   upstream_commit: "dd56f304b8538356e1dceebd741be502aea69c1a"
   local_path: "cli"
   lvscare_image_repo: "lvscare"
@@ -49,7 +49,8 @@ sealos_cli:
     已基于 labring/sealos@v5.2.0 以 sparse-checkout 引入 lifecycle/ 至 cli/，补齐
     containerd 2.x (version = 3) cgroup driver 解析适配，并默认内置 kubelet TopologyManager
     NUMA 优化基线（best-effort + container + prefer-closest-numa-nodes: "true"，支持 Clusterfile
-    显式覆盖及 K8s < v1.28.0 自动兼容剥离）；衍生发行版统一采用 v<upstream>-sk.<N> 版本号以与上游官方区分。
+    显式覆盖及 K8s < v1.28.0 自动兼容剥离）；发行版采用本仓库独立标准 SemVer（v0.x.y / v0.x.y-rc.N），
+    不与官方 labring/sealos v5.x 版本号冲突。
     使用与分发严格遵守根目录 LICENSE.md（仅限内部业务或个人非商业使用）。
 
 # Kubernetes 首批目标版本（精简仅保留 containerd 2.x + cgroup v2 + 现代版本 v1.34+）

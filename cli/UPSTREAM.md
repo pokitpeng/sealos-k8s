@@ -1,6 +1,6 @@
 # Sealos CLI (`cli/`) 上游溯源与修改说明
 
-## 上游来源（路线 B）
+## 上游来源
 
 - **上游仓库**：[`labring/sealos`](https://github.com/labring/sealos)
 - **基线标签**：`v5.2.0`
@@ -16,7 +16,7 @@
 - 仅限**内部业务使用**或**个人非商业使用**，严禁向第三方提供公有云、私有云或托管服务，严禁商业分发。
 - 对本目录内任何上游源码文件的修改均需保留原始版权与许可声明，并在此处及文件头记录修改说明（Modified Notice）。
 
-## Phase 2 核查结论与修改记录（Modified Notice）
+## 兼容性核查与修改记录（Modified Notice）
 
 ### 1. `image-cri-shim` 私有仓库（`sealos.hub:5000`）认证机制核查
 

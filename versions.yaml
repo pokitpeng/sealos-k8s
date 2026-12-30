@@ -35,7 +35,7 @@ registry:
   #     url: "registry.example.com/sealos-k8s"
   #     enabled: false
 
-# Sealos CLI 基线定义（路线 B：已以 sparse-checkout 引入 cli/）
+# Sealos CLI 基线定义（源自 labring/sealos@v5.2.0 lifecycle/，已引入 cli/）
 sealos_cli:
   upstream_repo: "https://github.com/labring/sealos"
   upstream_subdir: "lifecycle"

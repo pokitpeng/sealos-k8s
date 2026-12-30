@@ -6,11 +6,11 @@
 
 ## 1. 仓库定位与目录职责
 
-`sealos-k8s` 是一个独立社区维护的 Kubernetes 离线集群交付 Monorepo，采用**路线 B**（后续收编 `labring/sealos@v5.2.0` 的 `lifecycle/`），首批聚焦 Kubernetes `v1.34`、`v1.35`、`v1.36` 及 `containerd 2.x` + `cgroup v2`。
+`sealos-k8s` 是一个独立社区维护的 Kubernetes 离线集群交付 Monorepo，已收编 `labring/sealos@v5.2.0` 的 `lifecycle/` 至 `cli/`，首批聚焦 Kubernetes `v1.34`、`v1.35`、`v1.36` 及 `containerd 2.x` + `cgroup v2`。
 
 | 目录 / 文件 | 职责说明 |
 | --- | --- |
-| `cli/` | 存放后续以 `sparse-checkout` 引入的 `labring/sealos@v5.2.0` `lifecycle/` 源码及适配改动 |
+| `cli/` | 存放已以 `sparse-checkout` 引入的 `labring/sealos@v5.2.0` `lifecycle/` 源码及适配改动 |
 | `rootfs/k8s/` | Kubernetes `v1.34` / `v1.35` / `v1.36` 集群镜像（rootfs）构建定义与 `Kubefile` |
 | `rootfs/containerd/` | `containerd 2.x`、`runc`、`crictl` 及 `cgroup v2` 配置层构建定义 |
 | `rootfs/registry/` | 离线内建 OCI Registry 组件构建定义 |
@@ -21,7 +21,7 @@
 
 ---
 
-## 2. 路线 B 许可证与合规边界
+## 2. 许可证与合规边界
 
 本仓库同时包含两种上游许可协议，必须严格区分并保持合规：
 

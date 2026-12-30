@@ -11,7 +11,7 @@
 1. **镜像版本停滞**：Docker Hub 官方 `labring/kubernetes` 正式集群镜像停留在 `v1.33.x`，尚未覆盖后续 Kubernetes 版本。
 2. **构建链路分散**：原有 CLI、运行时 rootfs、中间缓存与集群插件分散在 `labring/sealos`、`labring-actions/runtime`、`labring-actions/cache`、`labring-actions/cluster-image` 等多个仓库中，跨仓依赖复杂、维护成本高。
 
-为此，本项目采用 **Monorepo 一体化维护模式（路线 B）**：
+为此，本项目采用 **Monorepo 一体化维护模式**：
 
 - 统一收编集群交付工具（`sealos` 生命周期子系统）、离线根文件系统镜像（rootfs）、常用集群插件与版本清单。
 - 精简历史包袱，**仅保留 `containerd 2.x`（`version = 3` 配置 + `cgroup v2`）及现代 Kubernetes 版本**，不再维护 Docker/CRI-Dockerd 及历史陈旧版本。
@@ -36,7 +36,7 @@
 
 1. **Sealos Sustainable Use License v1.0（[`LICENSE.md`](./LICENSE.md)）**：
    - 适用于 `cli/` 目录（源自 `labring/sealos@v5.2.0` 的 `lifecycle/`）及基于其派生的集群生命周期工具组件。
-   - **关键约束（路线 B 边界）**：
+   - **关键约束**：
      - 仅限用于**内部业务目的（Internal business purposes）**或**个人非商业用途（Personal, non-commercial use）**。
      - **严禁**用于向任何第三方提供任何形式的云服务（包括公有云、私有云或托管服务，无论免费或收费）。
      - **严禁**商业分发；仅允许出于非商业目的免费分发，且必须随附完整的许可证副本。
@@ -156,7 +156,7 @@ sealos-k8s/
 
 ---
 
-## 分阶段演进路线
+## 演进路线
 
 - **Phase 1 — 仓库骨架与规范初始化（已完成）**：
   - 建立 Monorepo 目录结构、上游双许可证合规落盘、`versions.yaml` 清单、`README.md` 与 `AGENTS.md`。

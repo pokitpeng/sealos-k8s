@@ -247,6 +247,25 @@ jobs:
           IMAGE_REF="${REGISTRY_PRIMARY}/kubernetes:${IMAGE_TAG}-amd64"
           echo "==> Smoke testing ${IMAGE_REF} on runner host"
           sudo systemctl stop docker docker.socket containerd || true
+          sudo systemctl disable docker docker.socket containerd || true
+          mapfile -t PKGS_TO_REMOVE < <(
+            dpkg-query -W -f='${Status}\t${Package}\n' 2>/dev/null \
+              | awk '$1=="install" && $3=="installed" {print $4}' \
+              | grep -E '^(moby-.*|docker\.io|docker-cli|docker-ce(-cli|-rootless-extras)?|docker-buildx(-plugin)?|docker-compose(-plugin|-v2)?|docker-doc|containerd(\.io)?)$' || true
+          )
+          if (( ${#PKGS_TO_REMOVE[@]} > 0 )); then
+            echo "==> Uninstalling preinstalled container packages:"
+            printf '%s\n' "${PKGS_TO_REMOVE[@]}"
+            sudo DEBIAN_FRONTEND=noninteractive apt-get purge -y "${PKGS_TO_REMOVE[@]}"
+          fi
+          hash -r
+          if docker_bin="$(command -v docker 2>/dev/null)"; then
+            echo "ERROR: docker binary still present after uninstall: ${docker_bin}" >&2
+            exit 1
+          fi
+          sudo rm -rf /var/run/docker.sock /run/containerd/containerd.sock /etc/cni/net.d/*
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y conntrack
           sudo _output/bin/k8s-cli-linux-amd64/sealos run "${IMAGE_REF}" --single
 
           KUBECONFIG_PATH="/etc/kubernetes/admin.conf"

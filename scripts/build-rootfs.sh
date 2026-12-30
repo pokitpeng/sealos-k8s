@@ -135,6 +135,17 @@ render_url() {
   printf '%s\n' "${tpl}"
 }
 
+to_abs_path() {
+  local p="$1"
+  if realpath -m / >/dev/null 2>&1; then
+    realpath -m -- "${p}"
+  elif [[ "${p}" == /* ]]; then
+    printf '%s\n' "${p}"
+  else
+    printf '%s/%s\n' "$(pwd)" "${p}"
+  fi
+}
+
 detect_host_arch() {
   case "$(uname -m)" in
     x86_64|amd64) echo "amd64" ;;
@@ -147,7 +158,19 @@ detect_host_arch() {
 }
 
 HOST_ARCH="$(detect_host_arch)"
-CLI_DIR="${CLI_DIR:-${REPO_ROOT}/_output/bin/linux_${ARCH}}"
+CLI_DIR="$(to_abs_path "${CLI_DIR:-${REPO_ROOT}/_output/bin/linux_${ARCH}}")"
+
+if [[ -n "${WORK_DIR}" ]]; then
+  WORK_DIR="$(to_abs_path "${WORK_DIR}")"
+fi
+
+if [[ -n "${HOST_SEALOS}" ]]; then
+  if [[ "${HOST_SEALOS}" == */* ]]; then
+    HOST_SEALOS="$(to_abs_path "${HOST_SEALOS}")"
+  elif resolved_sealos="$(type -P "${HOST_SEALOS}" 2>/dev/null)"; then
+    HOST_SEALOS="$(to_abs_path "${resolved_sealos}")"
+  fi
+fi
 
 KUBEADM_URL="$(render_url "${K8S_URL_TEMPLATE}" "${K8S_VERSION}" "${ARCH}" "kubeadm")"
 KUBELET_URL="$(render_url "${K8S_URL_TEMPLATE}" "${K8S_VERSION}" "${ARCH}" "kubelet")"
@@ -163,6 +186,13 @@ IMAGE_TAG_ARCH="${REGISTRY_PREFIX}/kubernetes:${K8S_IMAGE_TAG}-${ARCH}"
 echo "==> Build plan for Kubernetes ${K8S_VERSION} (minor=${K8S_MINOR}, arch=${ARCH})"
 echo "    Registry prefix : ${REGISTRY_PREFIX}"
 echo "    CLI version     : ${CLI_VERSION}"
+echo "    CLI dir         : ${CLI_DIR}"
+if [[ -n "${HOST_SEALOS}" ]]; then
+  echo "    Host sealos     : ${HOST_SEALOS}"
+fi
+if [[ -n "${WORK_DIR}" ]]; then
+  echo "    Work dir        : ${WORK_DIR}"
+fi
 echo "    lvscare image   : ${LVSCARE_REF}"
 echo "    Output tag      : ${IMAGE_TAG_ARCH}"
 echo "    kubeadm URL     : ${KUBEADM_URL}"
@@ -179,14 +209,23 @@ if [[ "${DRY_RUN}" == "true" ]]; then
 fi
 
 if [[ -z "${HOST_SEALOS}" ]]; then
-  if [[ -x "${REPO_ROOT}/_output/bin/linux_${HOST_ARCH}/sealos" ]]; then
-    HOST_SEALOS="${REPO_ROOT}/_output/bin/linux_${HOST_ARCH}/sealos"
-  elif command -v sealos >/dev/null 2>&1; then
-    HOST_SEALOS="$(command -v sealos)"
+  if [[ -f "${REPO_ROOT}/_output/bin/linux_${HOST_ARCH}/sealos" && -x "${REPO_ROOT}/_output/bin/linux_${HOST_ARCH}/sealos" ]]; then
+    HOST_SEALOS="$(to_abs_path "${REPO_ROOT}/_output/bin/linux_${HOST_ARCH}/sealos")"
+  elif resolved_sealos="$(type -P sealos 2>/dev/null)"; then
+    HOST_SEALOS="$(to_abs_path "${resolved_sealos}")"
   else
     echo "ERROR: host sealos binary not found; build cli first or pass --host-sealos" >&2
     exit 1
   fi
+elif [[ "${HOST_SEALOS}" != */* ]]; then
+  echo "ERROR: host sealos command not found in PATH: ${HOST_SEALOS}" >&2
+  exit 1
+fi
+
+if [[ ! -f "${HOST_SEALOS}" || ! -x "${HOST_SEALOS}" ]]; then
+  echo "ERROR: host sealos binary not found or not executable: ${HOST_SEALOS}" >&2
+  echo "       Run scripts/build-cli.sh --arch ${HOST_ARCH} first or pass a valid --host-sealos." >&2
+  exit 1
 fi
 
 for req_bin in sealctl image-cri-shim; do
@@ -199,7 +238,7 @@ done
 
 CLEANUP_WORK_DIR="false"
 if [[ -z "${WORK_DIR}" ]]; then
-  WORK_DIR="$(mktemp -d -t sealos-k8s-rootfs.XXXXXX)"
+  WORK_DIR="$(to_abs_path "$(mktemp -d -t sealos-k8s-rootfs.XXXXXX)")"
   CLEANUP_WORK_DIR="true"
 fi
 trap 'if [[ "${CLEANUP_WORK_DIR}" == "true" && -n "${WORK_DIR}" ]]; then rm -rf "${WORK_DIR}"; fi' EXIT

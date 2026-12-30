@@ -38,25 +38,19 @@
 
 ---
 
-## 3. 计算资源与执行位置约束（重要）
+## 3. 计算资源与执行位置规范
 
-本地 `vmware` 虚拟机配置较低，**严禁在 `vmware` 本机执行以下重型操作**（极易导致 OOM 或磁盘耗尽）：
+本仓库涉及 Go 二进制编译、多架构容器镜像构建以及大体积 Kubernetes 离线包处理，对 CPU、内存与磁盘空间要求较高。为避免低配开发机出现 OOM 或磁盘耗尽，请遵循以下执行位置规范：
 
-- **严禁本地执行**：
+- **避免在低配开发机直接执行的重型操作**：
   - Go 单元测试（`go test`、`make test*`）及大型 Go 二进制重型编译；
   - 容器镜像 / 集群 rootfs 构建与打包（`docker build`、`buildx`、`buildah`、`sealos build`）；
   - 大体积上游离线包批量下载与解压打包。
-- **本机允许的操作**：
+- **常规开发机适合执行的操作**：
   - 代码/文档/YAML 编辑、Git 分支与本地提交操作、轻量 YAML/Shell 语法检查、轻量代码审查与静态检查。
-- **重型任务统一执行位置**：
-  - **远程测试机 `km-test-gpu`**：通过 `rsync` 同步工作区（必须排除 `.git`、构建产物、缓存及任何敏感文件）后在远程目录执行单元测试、编译与镜像构建。
-    ```bash
-    rsync -az --delete \
-      --exclude=.git --exclude=bin --exclude=dist --exclude=build --exclude=out \
-      --exclude='**/.env' --exclude='*.key' --exclude='*.pem' --exclude='*kubeconfig*' \
-      ./ km-test-gpu:/tmp/sealos-k8s-test/
-    ```
+- **重型任务推荐执行位置**：
   - **GitHub Actions（`.github/workflows/`）**：负责多架构（`amd64`/`arm64`）正式镜像构建、校验与向 `ghcr.io/pokitpeng/sealos-k8s` 发布。
+  - **高配独立构建机 / 测试机**：在本地之外进行重型编译、单元测试与 OCI 镜像构建时，建议在独立的高配构建机上执行；同步代码或触发构建时，**严禁携带** `.env`、私钥（`*.key`、`*.pem`）、`kubeconfig`、Registry Token 等任何敏感文件，并排除 `.git` 与临时构建产物。
 
 ---
 
@@ -66,8 +60,8 @@
    - 所有改动必须在独立特性/修复分支（如 `feat/*`、`fix/*`、`chore/*`）上进行，经校验和评审后通过 Pull Request 合并至 `main`。
    - 除非收到用户明确指令，AI Agent **不得自行执行 `git push`**。
 2. **严禁提交或同步敏感信息**：
-   - 禁止将 `.env`、私钥（`*.key`、`*.pem`）、`kubeconfig`、GHCR/Docker Registry Token 等任何凭据提交到 Git 或同步至远程临时测试目录。
+   - 禁止将 `.env`、私钥（`*.key`、`*.pem`）、`kubeconfig`、GHCR/Docker Registry Token 等任何凭据提交到 Git 或同步至远程构建/测试环境。
 3. **工作区边界**：
-   - 仅限在 `/root/sealos-k8s` 仓库目录内读写文件，严禁触碰仓库外的无关目录或宿主敏感文件。
+   - 仅限在当前仓库根目录内读写文件，严禁触碰仓库外的无关目录或宿主敏感文件。
 4. **版本管理原则**：
    - 新增或升级 Kubernetes、containerd、runc、crictl、registry 版本时，必须先更新 `versions.yaml` 并注明核对日期与兼容说明，避免在脚本和 Workflow 中硬编码版本号。

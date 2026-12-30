@@ -42,7 +42,7 @@
      - **严禁**商业分发；仅允许出于非商业目的免费分发，且必须随附完整的许可证副本。
      - 修改上游源码时，必须在修改副本中保留原版权/许可声明，并添加显著的修改声明（Modified Notice）。
 2. **Apache License 2.0（[`LICENSE-APACHE-2.0`](./LICENSE-APACHE-2.0)）**：
-   - 适用于 `rootfs/`、`addons/`、`scripts/` 等源自 `labring-actions/runtime`、`labring-actions/cluster-image` 以及本仓独立编写的构建与编排脚本。
+   - 适用于 `rootfs/`、`addons/`、`scripts/` 及根目录 `versions.yaml` 等源自 `labring-actions/runtime`、`labring-actions/cluster-image` 以及本仓独立编写的构建、编排脚本与版本清单。
 
 > 如对 Sealos Sustainable Use License v1.0 存在商业授权需求，请直接联系上游官方：`license@sealos.io`。
 
@@ -54,9 +54,9 @@
 
 | Kubernetes 小版本 | 当前锁定目标补丁 | 定位与运行时要求 | 支持架构 |
 | --- | --- | --- | --- |
-| `v1.34` | `v1.34.13` | 承接官方 `v1.33.x` 之后的过渡版本（注：上游已于 2026-10-27 EOL，按需提供过渡交付） | `linux/amd64`, `linux/arm64` |
-| `v1.35` | `v1.35.12` | 过渡至 `containerd 2.x` 与纯 `cgroup v2` 环境（上游进入维护期） | `linux/amd64`, `linux/arm64` |
-| `v1.36` | `v1.36.8` | 活跃维护主线版本，基于 `containerd 2.x` + `cgroup v2` | `linux/amd64`, `linux/arm64` |
+| `v1.34` | `v1.34.13` | 过渡版本，统一采用 `containerd 2.x` + `cgroup v2`（注：承接官方 `v1.33.x`，上游已于 2026-10-27 EOL，按需提供过渡交付） | `linux/amd64`, `linux/arm64` |
+| `v1.35` | `v1.35.12` | 上游维护期版本，统一采用 `containerd 2.x` + `cgroup v2` | `linux/amd64`, `linux/arm64` |
+| `v1.36` | `v1.36.8` | 活跃维护主线版本，统一采用 `containerd 2.x` + `cgroup v2` | `linux/amd64`, `linux/arm64` |
 
 **CLI 与运行时基线**：
 
@@ -77,7 +77,7 @@ ghcr.io/pokitpeng/sealos-k8s
 
 - `ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.36.8`
 - `ghcr.io/pokitpeng/sealos-k8s/containerd:v2.x`（待锁定具体版本）
-- `ghcr.io/pokitpeng/sealos-k8s/registry:v3.x`（待兼容验证后锁定）
+- `ghcr.io/pokitpeng/sealos-k8s/registry:<tag>`（`v2.8.x` / `v3.x` 待兼容验证后锁定）
 
 同时，[`versions.yaml`](./versions.yaml) 预留了**可选镜像仓库切换与双推配置位**，支持后续在 CI/CD 中按需切换或双推至 Docker Hub、自建 Harbor 或云厂商镜像服务。
 

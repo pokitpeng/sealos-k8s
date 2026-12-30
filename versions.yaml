@@ -19,10 +19,9 @@ architectures:
 
 # 镜像仓库与发布配置
 registry:
-  # 默认主推仓库（支持通过环境变量或构建参数覆盖）
+  # 默认主推仓库（统一作为镜像仓库前缀，支持通过环境变量或构建参数覆盖）
+  # 镜像完整命名格式：<primary>/<component>:<tag>（例如：<primary>/kubernetes:<tag>）
   primary: "ghcr.io/pokitpeng/sealos-k8s"
-  # 镜像命名空间前缀规则：<primary>/<component>:<tag>
-  image_prefix: "ghcr.io/pokitpeng/sealos-k8s"
   # 是否开启多仓库双推（默认关闭，按需在 CI 中开启）
   dual_push: false
   # 预留可选镜像同步 / 双推目标列表（配置凭据后可启用）
@@ -77,11 +76,15 @@ kubernetes:
 # 容器运行时与基础组件清单
 # 说明：
 # - 仅保留 containerd 技术栈，彻底移除 Docker / cri-dockerd。
-# - containerd 明确采用 2.x 系列以完整适配 K8s v1.35+ 及纯 cgroup v2（systemd 驱动）。
+# - 上方 kubernetes.releases[*].runtime_profile 中的 "containerd-2x" 对应本段
+#   runtime.containerd（profile: "containerd-2x"，series: "2.x"，cgroup v2 + systemd 驱动），
+#   后续构建脚本应按该映射关系读取 runtime.containerd 配置。
+# - containerd 明确采用 2.x 系列以完整适配 K8s v1.34~v1.36 及纯 cgroup v2（systemd 驱动）。
 # - 以下具体锁定版本当前保留为占位（TBD），附 2026-12-30 上游最新参考版本，
 #   待 Phase 3 rootfs 构建与端到端兼容性验证完成后正式锁定。
 runtime:
   containerd:
+    profile: "containerd-2x"
     series: "2.x"
     version: "TBD"                 # 待 Phase 3 rootfs 构建测试后锁定
     upstream_latest_ref: "v2.4.4"  # 2026-12-30 查询自 github.com/containerd/containerd

@@ -1,0 +1,42 @@
+# Sealos CLI (`cli/`) 上游溯源与修改说明
+
+## 上游来源（路线 B）
+
+- **上游仓库**：[`labring/sealos`](https://github.com/labring/sealos)
+- **基线标签**：`v5.2.0`
+- **基线 Commit**：`dd56f304b8538356e1dceebd741be502aea69c1a`
+- **引入子目录**：`lifecycle/`（通过 `git sparse-checkout set lifecycle` 完整引入至本目录 `cli/`）
+- **引入日期**：`2026-12-30`
+
+> 上游原始 README 保留在 [`cli/README.md`](./README.md)。
+
+## 许可证约束
+
+- 本目录引入自 `labring/sealos@v5.2.0` 的源码及衍生修改受根目录 [`../LICENSE.md`](../LICENSE.md)（**Sealos Sustainable Use License v1.0**）约束。
+- 仅限**内部业务使用**或**个人非商业使用**，严禁向第三方提供公有云、私有云或托管服务，严禁商业分发。
+- 对本目录内任何上游源码文件的修改均需保留原始版权与许可声明，并在此处及文件头记录修改说明（Modified Notice）。
+
+## Phase 2 核查结论与修改记录（Modified Notice）
+
+### 1. `image-cri-shim` 私有仓库（`sealos.hub:5000`）认证机制核查
+
+- `staging/src/github.com/labring/image-cri-shim/pkg/types/config.go`（`PreProcess`）读取 `/etc/image-cri-shim.yaml` 中的 `address`（如 `http://sealos.hub:5000`）与 `auth`（`<username>:<password>`），构建高优先级离线仓库凭据（`OfflineCRIConfigs`）。
+- `staging/src/github.com/labring/image-cri-shim/pkg/server/cri_server_v1.go`（`PullImage`）在改写镜像名后，当调用方未显式传入 `req.Auth` 时会自动将 `OfflineCRIConfigs` 透传为 CRI `api.AuthConfig`（`req.Auth = ToV1AuthConfig(auth)`）。
+- **结论**：经由 `image-cri-shim` 的 kubelet 镜像拉取会自动携带认证信息；但 containerd CRI 运行时自身直接拉取 `pinned_images.sandbox`（pause 镜像）及直接调用 containerd 接口的场景不经由 `image-cri-shim`。由于 containerd 2.x 移除了 `config.toml` 中的 `registry.configs`，必须在 `rootfs/containerd/` 中通过 `/etc/containerd/certs.d/<domain>:<port>/hosts.toml` 的 `[host."http://..."].header` 配置 Basic Auth 以形成双保险。
+
+### 2. `pkg/runtime/kubernetes/` 针对 K8s `v1.34~v1.36` 核查
+
+- `pkg/runtime/kubernetes/kubeadm.go`（`getterKubeadmAPIVersion`）与 `config_versioning.go`（`shouldUseKubeadmV1beta4Features`）对 `>= v1.31.0` 自动使用 `kubeadm.k8s.io/v1beta4` 并附加证书有效期字段，对 `v1.34` / `v1.35` / `v1.36` 无硬编码上限阻塞。
+- `pkg/runtime/kubernetes/kubeadm.go`（`setCGroupDriverAndSocket`）通过 `sealctl cri cgroup-driver --short` 探测节点 cgroup driver，其底层调用 `staging/src/github.com/labring/image-cri-shim/pkg/cri/cri.go`。
+
+### 3. 修改文件清单
+
+| 文件 | 修改日期 | 修改说明 |
+| --- | --- | --- |
+| `staging/src/github.com/labring/image-cri-shim/pkg/cri/cri.go` | 2026-12-30 | 修复 `ContainerdRuntime.processConfigFile()` 仅解析 containerd 1.x `io.containerd.grpc.v1.cri` 的问题，新增对 containerd 2.x（`version = 3`）`io.containerd.cri.v1.runtime` 的解析支持，确保 `sealctl cri cgroup-driver` 在 containerd 2.x 下正确返回 `systemd`。 |
+| `staging/src/github.com/labring/image-cri-shim/pkg/cri/cri_test.go` | 2026-12-30 | 新增 `processConfigFile()` 单元测试，覆盖 containerd 2.x（`version = 3`）与 containerd 1.x（`version = 2`）配置解析场景。 |
+| `pkg/runtime/kubernetes/types/kubeadm_config_test.go` | 2026-12-30 | 修复上游遗留的 `TestKubeadmRuntime_setFeatureGatesConfiguration4Controller` 测试样例将已废弃 `kubeadm.k8s.io/v1beta2` 更新为 `kubeadm.k8s.io/v1beta3`，与 `decode.go` 保持一致。 |
+
+## 构建与测试提醒
+
+- 请勿在低配本地 `vmware` 宿主机直接执行 `go test` 或重型编译；相关构建与单元测试统一在远程 `km-test-gpu` 或 GitHub Actions 中执行（详见根目录 [`../AGENTS.md`](../AGENTS.md)）。

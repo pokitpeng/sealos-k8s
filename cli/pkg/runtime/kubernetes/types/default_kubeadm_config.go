@@ -106,6 +106,9 @@ metricsBindAddress: 0.0.0.0
 #ipvs:
 #  excludeCIDRs:
 #    - "10.103.97.2/32"`
+	// Modified Notice (sealos-k8s, 2026-12-30):
+	// - Built in recommended kubelet NUMA TopologyManager defaults
+	//   (best-effort + container + prefer-closest-numa-nodes: "true").
 	defaultKubeadmKubeletConfiguration = `apiVersion: kubelet.config.k8s.io/v1beta1
 kind: KubeletConfiguration
 authentication:
@@ -174,6 +177,10 @@ serializeImagePulls: false
 staticPodPath: /etc/kubernetes/manifests
 streamingConnectionIdleTimeout: 4h0m0s
 syncFrequency: 1m0s
+topologyManagerPolicy: best-effort
+topologyManagerScope: container
+topologyManagerPolicyOptions:
+  prefer-closest-numa-nodes: "true"
 volumeStatsAggPeriod: 1m0s
 enableServer: true
 registerNode: true

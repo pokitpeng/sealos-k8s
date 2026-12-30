@@ -72,6 +72,29 @@ var defaultMergeOpts = []func(*mergo.Config){
 	mergo.WithAppendSlice,
 }
 
+// Modified Notice (sealos-k8s, 2026-12-30):
+// - Added DeepCopy on KubeadmConfig and cloned incoming Clusterfile configs in
+//   LoadFromClusterfile so user-supplied maps/slices are never mutated by
+//   subsequent default merges.
+// - Added FinalizeKubeletTopologyManagerConfiguration (invoked from
+//   FinalizeFeatureGatesConfiguration) to strip prefer-closest-numa-nodes on
+//   Kubernetes < v1.28.0 where kubelet rejects the option at startup.
+
+// DeepCopy returns a deep copy of KubeadmConfig so merged configurations do not
+// share mutable map or slice backing storage with the caller's copy.
+func (k *KubeadmConfig) DeepCopy() *KubeadmConfig {
+	if k == nil {
+		return nil
+	}
+	out := &KubeadmConfig{}
+	k.InitConfiguration.DeepCopyInto(&out.InitConfiguration)
+	k.ClusterConfiguration.DeepCopyInto(&out.ClusterConfiguration)
+	k.JoinConfiguration.DeepCopyInto(&out.JoinConfiguration)
+	k.KubeProxyConfiguration.DeepCopyInto(&out.KubeProxyConfiguration)
+	k.KubeletConfiguration.DeepCopyInto(&out.KubeletConfiguration)
+	return out
+}
+
 // LoadFromClusterfile :Load KubeadmConfig from Clusterfile.
 // If it has `KubeadmConfig` in Clusterfile, load every field to each configuration.
 // If Kubeadm raw Config in Clusterfile, just load it.
@@ -79,7 +102,7 @@ func (k *KubeadmConfig) LoadFromClusterfile(kubeadmConfig *KubeadmConfig) error 
 	if kubeadmConfig == nil {
 		return nil
 	}
-	return k.mutuallyExclusiveMerge(kubeadmConfig)
+	return k.mutuallyExclusiveMerge(kubeadmConfig.DeepCopy())
 }
 
 // mutuallyExclusiveMerge merge from kubeadmConfig, the mutually exclusive field will be droped.
@@ -280,6 +303,36 @@ func (k *KubeadmConfig) FinalizeFeatureGatesConfiguration() {
 
 	k.KubeletConfiguration.FeatureGates = updateFeatureGatesConfiguration(
 		k.KubeletConfiguration.FeatureGates, k.ClusterConfiguration.KubernetesVersion).(map[string]bool)
+	k.FinalizeKubeletTopologyManagerConfiguration()
+}
+
+const (
+	// TopologyManagerPreferClosestNUMANodesOption is the kubelet TopologyManager
+	// policy option introduced as Beta (default enabled) in Kubernetes v1.28 and
+	// promoted to GA in v1.32.
+	TopologyManagerPreferClosestNUMANodesOption = "prefer-closest-numa-nodes"
+	topologyManagerPreferClosestNUMANodesMinVer = "v1.28.0"
+)
+
+// FinalizeKubeletTopologyManagerConfiguration strips topologyManagerPolicyOptions
+// entries unsupported by Kubernetes < v1.28.0 while preserving topologyManagerPolicy
+// and topologyManagerScope.
+func (k *KubeadmConfig) FinalizeKubeletTopologyManagerConfiguration() {
+	if k.ClusterConfiguration.KubernetesVersion == "" {
+		return
+	}
+	ver, err := versionutil.ParseSemantic(k.ClusterConfiguration.KubernetesVersion)
+	if err != nil {
+		return
+	}
+	if ver.LessThan(versionutil.MustParseSemantic(topologyManagerPreferClosestNUMANodesMinVer)) {
+		if len(k.KubeletConfiguration.TopologyManagerPolicyOptions) > 0 {
+			delete(k.KubeletConfiguration.TopologyManagerPolicyOptions, TopologyManagerPreferClosestNUMANodesOption)
+			if len(k.KubeletConfiguration.TopologyManagerPolicyOptions) == 0 {
+				k.KubeletConfiguration.TopologyManagerPolicyOptions = nil
+			}
+		}
+	}
 }
 
 // https://kubernetes.io/docs/reference/command-line-tools-reference/feature-gates-removed/

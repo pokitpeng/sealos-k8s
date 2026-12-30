@@ -780,6 +780,11 @@ func sanitizeKubeletConfigForVersion(kubeletConfig []byte, version string) ([]by
 	if err != nil {
 		return nil, err
 	}
+	// Modified Notice (sealos-k8s, 2026-12-30):
+	// Strip prefer-closest-numa-nodes on Kubernetes < v1.28.0.
+	if sver.LessThan(V1280) {
+		deletePreferClosestNUMANodesOption(config)
+	}
 	delete(config, "containerRuntimeEndpoint")
 	delete(config, "imageMaximumGCAge")
 	deleteNestedMapKey(config, "logging", "options", "text")

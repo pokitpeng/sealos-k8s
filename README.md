@@ -58,21 +58,21 @@
 | `v1.35` | `v1.35.12` | `v1.35.0` | `containerd v2.4.4` + `runc v1.6.1` + `registry v2.8.3`（`cgroup v2`） | `linux/amd64`, `linux/arm64` |
 | `v1.36` | `v1.36.8` | `v1.36.0` | `containerd v2.4.4` + `runc v1.6.1` + `registry v2.8.3`（`cgroup v2`） | `linux/amd64`, `linux/arm64` |
 
-- **Sealos CLI（`cli/`）**：基于 `labring/sealos@v5.2.0` 基线的本仓衍生发行版 **`v5.2.0-sk.1`**（包含 `sealos`、`sealctl`、`image-cri-shim`、`lvscare`）。
+- **Sealos CLI（`cli/`）**：基于 `labring/sealos@v5.2.0` 基线的本仓衍生发行版 **`v5.2.0-sk.2`**（包含 `sealos`、`sealctl`、`image-cri-shim`、`lvscare`）。
 - **控制面与 `pause` 镜像**：构建 rootfs 时自动通过对应版本 `kubeadm config images list --kubernetes-version=vX.Y.Z` 解析生成 `images/shim/DefaultImageList` 与 `sandboxImage`。
 
 ---
 
 ## 下载与安装 CLI
 
-> **CLI 版本号规范**：本仓库发布的 CLI 统一采用 **`v<上游基线>-sk.<N>`**（例如 `v5.2.0-sk.1`），用于与官方 [`labring/sealos`](https://github.com/labring/sealos) 发版清晰区分；该 CLI 已补齐 `containerd 2.x`（`version = 3`）`cgroup driver` 解析适配，**可直接用于部署本仓库已发布的 `v1.34.13`、`v1.35.12`、`v1.36.8` 集群镜像**。
+> **CLI 版本号规范**：本仓库发布的 CLI 统一采用 **`v<上游基线>-sk.<N>`**（例如 `v5.2.0-sk.2`），用于与官方 [`labring/sealos`](https://github.com/labring/sealos) 发版清晰区分；该 CLI 已补齐 `containerd 2.x`（`version = 3`）`cgroup driver` 解析适配并默认内置 kubelet NUMA TopologyManager 推荐基线，**可直接用于部署本仓库已发布的 `v1.34.13`、`v1.35.12`、`v1.36.8` 集群镜像**。
 
 无需登录 GitHub，可直接从 [GitHub Releases](https://github.com/pokitpeng/sealos-k8s/releases) 下载 `linux/amd64` 或 `linux/arm64` 预编译压缩包（内含 `sealos`、`sealctl`、`image-cri-shim`、`lvscare` 四个可执行文件）：
 
 ### Linux `amd64`
 
 ```bash
-CLI_VER="v5.2.0-sk.1"
+CLI_VER="v5.2.0-sk.2"
 curl -fsSLO "https://github.com/pokitpeng/sealos-k8s/releases/download/${CLI_VER}/sealos_${CLI_VER}_linux_amd64.tar.gz"
 curl -fsSLO "https://github.com/pokitpeng/sealos-k8s/releases/download/${CLI_VER}/sealos_${CLI_VER}_checksums.txt"
 
@@ -87,7 +87,7 @@ sealos version
 ### Linux `arm64`
 
 ```bash
-CLI_VER="v5.2.0-sk.1"
+CLI_VER="v5.2.0-sk.2"
 curl -fsSLO "https://github.com/pokitpeng/sealos-k8s/releases/download/${CLI_VER}/sealos_${CLI_VER}_linux_arm64.tar.gz"
 curl -fsSLO "https://github.com/pokitpeng/sealos-k8s/releases/download/${CLI_VER}/sealos_${CLI_VER}_checksums.txt"
 
@@ -101,6 +101,30 @@ sealos version
 
 > 如需在离线节点单独使用 `sealctl`、`image-cri-shim` 或 `lvscare`，可去掉 `tar` 命令末尾的 `sealos` 参数，将压缩包内全部 4 个二进制解压安装。
 
+### 默认内置 kubelet NUMA TopologyManager 基线
+
+从 **`v5.2.0-sk.2`** 起，CLI 默认生成的 `KubeletConfiguration` 已内置以下 NUMA 拓扑管理推荐基线：
+
+```yaml
+topologyManagerPolicy: best-effort
+topologyManagerScope: container
+topologyManagerPolicyOptions:
+  prefer-closest-numa-nodes: "true"
+```
+
+- **适用场景**：在多卡、多 NUMA 的 GPU/RDMA 节点上优先将同容器的 CPU、内存与设备（GPU/NIC）对齐到同一或距离最近的 NUMA 节点，降低跨 NUMA 访存与 PCIe 通信开销；采用 `best-effort` 策略不会拒绝 Pod 准入，且在单 NUMA 节点上**零副作用**。
+- **旧版 K8s 兼容**：若目标集群版本 `< v1.28.0`，CLI 会自动剥离 `prefer-closest-numa-nodes`（同时保留 `topologyManagerPolicy` 与 `topologyManagerScope`），避免旧版 kubelet 启动校验失败。
+- **按需覆盖**：在 `Clusterfile` 中追加 `KubeletConfiguration` 文档即可显式覆盖任意字段（用户配置始终优先于内置默认值），例如切换为 `single-numa-node` 或关闭选项：
+
+```yaml
+apiVersion: kubelet.config.k8s.io/v1beta1
+kind: KubeletConfiguration
+topologyManagerPolicy: single-numa-node   # 或 none / restricted
+topologyManagerScope: pod                 # 或 container
+topologyManagerPolicyOptions:
+  prefer-closest-numa-nodes: "false"
+```
+
 ---
 
 ## 镜像仓库与使用示例
@@ -113,12 +137,12 @@ ghcr.io/pokitpeng/sealos-k8s
 
 ### 多架构集群镜像标签
 
-- `ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.36.8`（以及 `v1.36.8-v5.2.0-sk.1`）
-- `ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.35.12`（以及 `v1.35.12-v5.2.0-sk.1`）
-- `ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.34.13`（以及 `v1.34.13-v5.2.0-sk.1`）
-- `ghcr.io/pokitpeng/sealos-k8s/lvscare:v5.2.0-sk.1`（稳定版及 `-sk.<N>` 衍生版同步更新 `lvscare:latest`）
+- `ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.36.8`（以及 `v1.36.8-v5.2.0-sk.2`）
+- `ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.35.12`（以及 `v1.35.12-v5.2.0-sk.2`）
+- `ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.34.13`（以及 `v1.34.13-v5.2.0-sk.2`）
+- `ghcr.io/pokitpeng/sealos-k8s/lvscare:v5.2.0-sk.2`（稳定版及 `-sk.<N>` 衍生版同步更新 `lvscare:latest`）
 
-> 生产集群建议锁定带 CLI 版本后缀的不可变 Kubernetes 镜像 tag（如 `ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.36.8-v5.2.0-sk.1`），避免浮动标签受后续发布影响；已发布的 `v1.34.13` / `v1.35.12` / `v1.36.8` 集群镜像均可直接使用 `v5.2.0-sk.1` CLI 部署。
+> 生产集群建议锁定带 CLI 版本后缀的不可变 Kubernetes 镜像 tag（如 `ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.36.8-v5.2.0-sk.2`），避免浮动标签受后续发布影响；已发布的 `v1.34.13` / `v1.35.12` / `v1.36.8` 集群镜像均可直接使用 `v5.2.0-sk.2` CLI 部署。
 
 ### 使用示例（离线/在线部署集群）
 

@@ -64,8 +64,11 @@ func (k *KubeadmRuntime) GetRawConfig() ([]byte, error) {
 	if k.config.KubeadmConfig == nil {
 		return nil, errors.New("please provide a nonnull config")
 	}
-	in := *k.config.KubeadmConfig
-	k.kubeadmConfig = &in
+	// Modified Notice (sealos-k8s, 2026-12-30):
+	// Initialize a fresh KubeadmConfig before CompleteKubeadmConfig so Merge("")
+	// does not mutate maps (such as TopologyManagerPolicyOptions) aliased with
+	// k.config.KubeadmConfig before LoadFromClusterfile applies user overrides.
+	k.kubeadmConfig = types.NewKubeadmConfig()
 
 	if err := k.CompleteKubeadmConfig(); err != nil {
 		return nil, err

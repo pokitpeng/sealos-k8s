@@ -36,6 +36,11 @@
 | `staging/src/github.com/labring/image-cri-shim/pkg/cri/cri.go` | 2026-12-30 | 修复 `ContainerdRuntime.processConfigFile()` 仅解析 containerd 1.x `io.containerd.grpc.v1.cri` 的问题，新增对 containerd 2.x（`version = 3`）`io.containerd.cri.v1.runtime` 的解析支持，确保 `sealctl cri cgroup-driver` 在 containerd 2.x 下正确返回 `systemd`。 |
 | `staging/src/github.com/labring/image-cri-shim/pkg/cri/cri_test.go` | 2026-12-30 | 新增 `processConfigFile()` 单元测试，覆盖 containerd 2.x（`version = 3`）与 containerd 1.x（`version = 2`）配置解析场景。 |
 | `pkg/runtime/kubernetes/types/kubeadm_config_test.go` | 2026-12-30 | 修复上游遗留的 `TestKubeadmRuntime_setFeatureGatesConfiguration4Controller` 测试样例将已废弃 `kubeadm.k8s.io/v1beta2` 更新为 `kubeadm.k8s.io/v1beta3`，与 `decode.go` 保持一致。 |
+| `pkg/runtime/kubernetes/types/default_kubeadm_config.go` | 2026-12-30 | 在 `defaultKubeadmKubeletConfiguration` 中默认内置 kubelet NUMA TopologyManager 推荐基线：`topologyManagerPolicy: best-effort`、`topologyManagerScope: container`、`topologyManagerPolicyOptions["prefer-closest-numa-nodes"]: "true"`。 |
+| `pkg/runtime/kubernetes/types/kubeadm_config.go` | 2026-12-30 | 为 `KubeadmConfig` 增加 `DeepCopy()` 并在 `LoadFromClusterfile()` 中深拷贝用户配置防止默认合并反向污染用户 map；新增 `FinalizeKubeletTopologyManagerConfiguration()`（由 `FinalizeFeatureGatesConfiguration()` 自动调用），在目标 K8s `< v1.28.0` 时自动移除 `prefer-closest-numa-nodes`（map 为空时置 `nil`）同时保留 `topologyManagerPolicy` 与 `topologyManagerScope`。 |
+| `pkg/runtime/kubernetes/runtime.go` | 2026-12-30 | `GetRawConfig()` 改为从全新的 `types.NewKubeadmConfig()` 初始化后再执行 `CompleteKubeadmConfig()`，避免浅拷贝导致默认合并阶段覆写用户 `Clusterfile` 中的 map（如 `topologyManagerPolicyOptions`）。 |
+| `pkg/runtime/kubernetes/config_versioning.go` & `pkg/runtime/kubernetes/upgrade.go` | 2026-12-30 | 在 `marshalConfigsForVersion()` 与 `sanitizeKubeletConfigForVersion()` 中补充渲染/升级侧 `< v1.28.0` 兼容防护，兜底剥离不兼容的 `prefer-closest-numa-nodes`。 |
+| `pkg/runtime/kubernetes/types/topology_manager_test.go` & `pkg/runtime/kubernetes/topology_manager_test.go` | 2026-12-30 | 新增单元测试，覆盖默认 TopologyManager 配置、`Clusterfile` 显式覆盖优先，以及 K8s `v1.36.8` / `v1.34.13` / `v1.28.0` 保留与 `v1.27.16` 剥离行为。 |
 
 ## 构建与测试提醒
 

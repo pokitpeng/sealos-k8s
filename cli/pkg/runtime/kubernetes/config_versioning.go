@@ -38,8 +38,24 @@ func shouldUseKubeadmV1beta4Features(version string) (bool, error) {
 	return !sver.LessThan(V1310), nil
 }
 
+// Modified Notice (sealos-k8s, 2026-12-30):
+// - Added render-time stripping of kubelet topologyManagerPolicyOptions
+//   "prefer-closest-numa-nodes" when marshaling configs for Kubernetes < v1.28.0.
+
+func shouldStripPreferClosestNUMANodes(version string) (bool, error) {
+	sver, err := semver.NewVersion(version)
+	if err != nil {
+		return false, fmt.Errorf("parse kubernetes version %q: %w", version, err)
+	}
+	return sver.LessThan(V1280), nil
+}
+
 func marshalConfigsForVersion(version string, configs ...interface{}) ([]byte, error) {
 	enableV1beta4Features, err := shouldUseKubeadmV1beta4Features(version)
+	if err != nil {
+		return nil, err
+	}
+	stripPreferClosestNUMA, err := shouldStripPreferClosestNUMANodes(version)
 	if err != nil {
 		return nil, err
 	}
@@ -56,9 +72,49 @@ func marshalConfigsForVersion(version string, configs ...interface{}) ([]byte, e
 				return nil, err
 			}
 		}
+		if stripPreferClosestNUMA {
+			data, err = stripUnsupportedKubeletTopologyOptions(data)
+			if err != nil {
+				return nil, err
+			}
+		}
 		docs = append(docs, data)
 	}
 	return bytes.Join(docs, []byte("\n---\n")), nil
+}
+
+func stripUnsupportedKubeletTopologyOptions(raw []byte) ([]byte, error) {
+	doc, err := yaml.UnmarshalToMap(raw)
+	if err != nil {
+		return nil, err
+	}
+	kind, _ := doc["kind"].(string)
+	if kind != "KubeletConfiguration" {
+		return raw, nil
+	}
+	if !deletePreferClosestNUMANodesOption(doc) {
+		return raw, nil
+	}
+	return yaml.Marshal(doc)
+}
+
+func deletePreferClosestNUMANodesOption(doc map[string]interface{}) bool {
+	rawOpts, ok := doc["topologyManagerPolicyOptions"]
+	if !ok || rawOpts == nil {
+		return false
+	}
+	opts, ok := rawOpts.(map[string]interface{})
+	if !ok {
+		return false
+	}
+	if _, exists := opts[types.TopologyManagerPreferClosestNUMANodesOption]; !exists {
+		return false
+	}
+	delete(opts, types.TopologyManagerPreferClosestNUMANodesOption)
+	if len(opts) == 0 {
+		delete(doc, "topologyManagerPolicyOptions")
+	}
+	return true
 }
 
 func appendKubeadmCertValidityPeriods(raw []byte) ([]byte, error) {

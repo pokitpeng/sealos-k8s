@@ -1,0 +1,62 @@
+# Build outputs & archives
+bin/
+dist/
+build/
+out/
+_output/
+artifacts/
+*.tar
+*.tar.gz
+*.tgz
+*.oci
+oci-layout/
+rootfs-build/
+
+# Go build & test caches / artifacts
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+coverage.*
+.go/
+.gocache/
+
+# OCI / BuildKit / Container build caches
+.cache/
+.buildx-cache/
+.buildkit-cache/
+.sealos/
+
+# Secrets, credentials & cluster configs (NEVER commit)
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+*.p12
+*.pfx
+*.jks
+*kubeconfig*
+kubeconfig
+admin.conf
+super-admin.conf
+.kube/
+secrets/
+credentials/
+auth.json
+.docker/config.json
+
+# Temporary files, logs & OS / Editor junk
+*.log
+*.tmp
+*.bak
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

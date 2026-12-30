@@ -20,7 +20,8 @@ set -euo pipefail
 cd "$(dirname "$0")" >/dev/null 2>&1 || exit 1
 source common.sh
 readonly BIN_DIR=${BIN_DIR:-/usr/bin}
-readonly SHIM_SOCK=${SEALOS_SYS_IMAGE_ENDPOINT:-/var/run/image-cri-shim.sock}
+readonly SHIM_SOCK_RAW=${SEALOS_SYS_IMAGE_ENDPOINT:-/var/run/image-cri-shim.sock}
+readonly SHIM_SOCK=${SHIM_SOCK_RAW#unix://}
 
 cp -f ../etc/image-cri-shim.service /etc/systemd/system/
 install -m 0600 ../etc/image-cri-shim.yaml /etc/image-cri-shim.yaml

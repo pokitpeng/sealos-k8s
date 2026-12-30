@@ -39,23 +39,35 @@ fi
 mkdir -p /etc/containerd/certs.d "${BIN_DIR}"
 cp ../etc/containerd.service /etc/systemd/system/
 
-# Install containerd 2.x binaries (official containerd-static tarball layout: bin/*)
+tmp_extract_dir=""
+tmp_hosts=""
+cleanup() {
+  if [ -n "${tmp_extract_dir}" ] && [ -d "${tmp_extract_dir}" ]; then
+    rm -rf "${tmp_extract_dir}"
+  fi
+  if [ -n "${tmp_hosts}" ] && [ -f "${tmp_hosts}" ]; then
+    rm -f "${tmp_hosts}"
+  fi
+}
+trap cleanup EXIT
+
+install_tar_binaries() {
+  local archive="$1"
+  local strip_components="$2"
+  tmp_extract_dir="$(mktemp -d -t containerd-extract.XXXXXX)"
+  tar -zxf "${archive}" --strip-components="${strip_components}" -C "${tmp_extract_dir}"
+  while IFS= read -r -d '' bin_file; do
+    install -m 0755 "${bin_file}" "${BIN_DIR}/$(basename "${bin_file}")"
+  done < <(find "${tmp_extract_dir}" -type f -print0)
+  rm -rf "${tmp_extract_dir}"
+  tmp_extract_dir=""
+}
+
+# Install containerd 2.x binaries atomically via temp extraction + install(1) to avoid ETXTBSY
 if [ -f ../cri/containerd-static.tar.gz ]; then
-  tar -zxf ../cri/containerd-static.tar.gz --strip-components=1 -C "${BIN_DIR}"
-  while IFS= read -r entry; do
-    bin_name="${entry##*/}"
-    if [ -n "${bin_name}" ] && [ -f "${BIN_DIR}/${bin_name}" ]; then
-      chmod a+x "${BIN_DIR}/${bin_name}"
-    fi
-  done < <(tar -tzf ../cri/containerd-static.tar.gz)
+  install_tar_binaries ../cri/containerd-static.tar.gz 1
 elif [ -f ../cri/cri-containerd.tar.gz ]; then
-  tar -zxf ../cri/cri-containerd.tar.gz --strip-components=2 -C "${BIN_DIR}"
-  while IFS= read -r entry; do
-    bin_name="${entry##*/}"
-    if [ -n "${bin_name}" ] && [ -f "${BIN_DIR}/${bin_name}" ]; then
-      chmod a+x "${BIN_DIR}/${bin_name}"
-    fi
-  done < <(tar -tzf ../cri/cri-containerd.tar.gz)
+  install_tar_binaries ../cri/cri-containerd.tar.gz 2
 else
   error "No containerd archive found under ../cri/ (expected containerd-static.tar.gz)"
 fi
@@ -80,28 +92,49 @@ hosts_file="${certs_dir}/hosts.toml"
 mkdir -p "${certs_dir}"
 
 if [ -f ../etc/hosts.toml ]; then
-  cp ../etc/hosts.toml "${hosts_file}"
+  install -m 0600 ../etc/hosts.toml "${hosts_file}"
 else
-  cat >"${hosts_file}" <<EOF
+  (
+    umask 077
+    cat >"${hosts_file}" <<EOF
 server = "http://${registry_domain}:${registry_port}"
 
 [host."http://${registry_domain}:${registry_port}"]
   capabilities = ["pull", "resolve", "push"]
-  skip_verify = true
 EOF
+  )
 fi
 
-# Ensure Basic Auth header is present when credentials are supplied via env
-# without leaking plaintext credentials or base64 tokens to logs.
+# Ensure Basic Auth header is present/updated when credentials are supplied via env
+# without leaking plaintext credentials or base64 tokens to logs or process args.
 if [ -n "${registryUsername:-}" ] && [ -n "${registryPassword:-}" ]; then
-  if ! grep -q 'authorization[[:space:]]*=' "${hosts_file}" 2>/dev/null; then
-    basic_auth="$(printf '%s:%s' "${registryUsername}" "${registryPassword}" | base64 | tr -d '\n')"
+  basic_auth="$(printf '%s:%s' "${registryUsername}" "${registryPassword}" | base64 | tr -d '\n')"
+  if grep -qE 'authorization[[:space:]]*=' "${hosts_file}" 2>/dev/null; then
+    tmp_hosts="$(mktemp "${certs_dir}/hosts.toml.XXXXXX")"
+    chmod 0600 "${tmp_hosts}"
+    while IFS= read -r line || [ -n "${line}" ]; do
+      if [[ "${line}" =~ ^([[:space:]]*)authorization[[:space:]]*= ]]; then
+        printf '%sauthorization = "Basic %s"\n' "${BASH_REMATCH[1]}" "${basic_auth}"
+      else
+        printf '%s\n' "${line}"
+      fi
+    done <"${hosts_file}" >"${tmp_hosts}"
+    mv -f "${tmp_hosts}" "${hosts_file}"
+    tmp_hosts=""
+  else
+    if [ -s "${hosts_file}" ] && [ -n "$(tail -c 1 "${hosts_file}")" ]; then
+      printf '\n' >>"${hosts_file}"
+    fi
     cat >>"${hosts_file}" <<EOF
   [host."http://${registry_domain}:${registry_port}".header]
     authorization = "Basic ${basic_auth}"
 EOF
-    unset basic_auth
   fi
+  unset basic_auth
+fi
+
+# Derive final permissions and log message from actual hosts.toml content
+if grep -qE 'authorization[[:space:]]*=' "${hosts_file}" 2>/dev/null; then
   chmod 0600 "${hosts_file}"
   logger "configured containerd certs.d hosts.toml with registry authentication for ${registry_domain}:${registry_port}"
 else

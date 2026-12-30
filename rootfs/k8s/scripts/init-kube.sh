@@ -24,8 +24,8 @@ readonly BIN_DIR=${BIN_DIR:-/usr/bin}
 grep -qE '127\.0\.0\.1[[:space:]].*localhost' /etc/hosts || echo "127.0.0.1 localhost" >>/etc/hosts
 grep -qE '::1[[:space:]].*localhost' /etc/hosts || echo "::1 localhost" >>/etc/hosts
 
-cp -a ../scripts/kubelet-pre-start.sh "${BIN_DIR}"
-cp -a ../scripts/kubelet-post-stop.sh "${BIN_DIR}"
+install -m 0755 ../scripts/kubelet-pre-start.sh "${BIN_DIR}/kubelet-pre-start.sh"
+install -m 0755 ../scripts/kubelet-post-stop.sh "${BIN_DIR}/kubelet-post-stop.sh"
 
 source common.sh
 disable_firewalld
@@ -45,7 +45,11 @@ if ! grep -E "($sealos_b|$sealos_e)" /etc/security/limits.conf >/dev/null 2>&1; 
   } >>/etc/security/limits.conf
 fi
 
-cp -a ../bin/* "${BIN_DIR}"
+for bin_file in ../bin/*; do
+  if [ -f "${bin_file}" ]; then
+    install -m 0755 "${bin_file}" "${BIN_DIR}/$(basename "${bin_file}")"
+  fi
+done
 
 # Pull pause image after image-cri-shim is running
 if [ -n "${registryDomain:-}" ] && [ -n "${registryPort:-}" ] && [ -n "${sandboxImage:-}" ]; then

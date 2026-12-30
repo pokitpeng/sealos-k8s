@@ -159,14 +159,12 @@ CRICTL_URL="$(render_url "${CRICTL_URL_TEMPLATE}" "${CRICTL_VERSION}" "${ARCH}")
 REGISTRY_URL="$(render_url "${REGISTRY_URL_TEMPLATE}" "${REGISTRY_VERSION}" "${ARCH}")"
 
 IMAGE_TAG_ARCH="${REGISTRY_PREFIX}/kubernetes:${K8S_IMAGE_TAG}-${ARCH}"
-IMAGE_TAG_FULL_ARCH="${REGISTRY_PREFIX}/kubernetes:${K8S_IMAGE_TAG}-${CLI_VERSION}-${ARCH}"
 
 echo "==> Build plan for Kubernetes ${K8S_VERSION} (minor=${K8S_MINOR}, arch=${ARCH})"
 echo "    Registry prefix : ${REGISTRY_PREFIX}"
 echo "    CLI version     : ${CLI_VERSION}"
 echo "    lvscare image   : ${LVSCARE_REF}"
-echo "    Output tags     : ${IMAGE_TAG_ARCH}"
-echo "                      ${IMAGE_TAG_FULL_ARCH}"
+echo "    Output tag      : ${IMAGE_TAG_ARCH}"
 echo "    kubeadm URL     : ${KUBEADM_URL}"
 echo "    kubelet URL     : ${KUBELET_URL}"
 echo "    kubectl URL     : ${KUBECTL_URL}"
@@ -217,10 +215,11 @@ download_file() {
   curl -fsSL --retry 3 --retry-delay 3 -o "${dest}" "${url}"
 }
 
-# 1. Copy rootfs templates (containerd 2.x + registry + k8s)
+# 1. Copy rootfs templates (containerd 2.x + registry + k8s), excluding repo docs
 cp -a "${REPO_ROOT}/rootfs/containerd/." "${STAGE_DIR}/"
 cp -a "${REPO_ROOT}/rootfs/registry/." "${STAGE_DIR}/"
 cp -a "${REPO_ROOT}/rootfs/k8s/." "${STAGE_DIR}/"
+rm -f "${STAGE_DIR}/README.md"
 
 # 2. Merge CLI binaries for target arch
 install -m 0755 "${CLI_DIR}/image-cri-shim" "${STAGE_DIR}/cri/image-cri-shim"
@@ -289,13 +288,9 @@ pushd "${STAGE_DIR}" >/dev/null
   .
 popd >/dev/null
 
-"${HOST_SEALOS}" tag "${IMAGE_TAG_ARCH}" "${IMAGE_TAG_FULL_ARCH}"
-
 if [[ "${PUSH}" == "true" ]]; then
   echo "==> Pushing ${IMAGE_TAG_ARCH}"
   "${HOST_SEALOS}" push "${IMAGE_TAG_ARCH}"
-  echo "==> Pushing ${IMAGE_TAG_FULL_ARCH}"
-  "${HOST_SEALOS}" push "${IMAGE_TAG_FULL_ARCH}"
 fi
 
-echo "==> Successfully built ${IMAGE_TAG_ARCH} and ${IMAGE_TAG_FULL_ARCH}"
+echo "==> Successfully built ${IMAGE_TAG_ARCH}"

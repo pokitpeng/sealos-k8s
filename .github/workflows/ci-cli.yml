@@ -32,7 +32,6 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 env:
   GO_VERSION: "1.23.1"
@@ -95,9 +94,11 @@ jobs:
 
       - name: Resolve CLI version
         id: ver
+        env:
+          CLI_VERSION_OVERRIDE: ${{ inputs.cli_version_override }}
         run: |
-          if [[ -n "${{ inputs.cli_version_override }}" ]]; then
-            cli_ver="${{ inputs.cli_version_override }}"
+          if [[ -n "${CLI_VERSION_OVERRIDE}" ]]; then
+            cli_ver="${CLI_VERSION_OVERRIDE}"
           elif [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
             cli_ver="${GITHUB_REF_NAME}"
           else
@@ -106,8 +107,11 @@ jobs:
           echo "cli_version=${cli_ver}" >> "$GITHUB_OUTPUT"
 
       - name: Build CLI binaries
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+          CLI_VERSION: ${{ steps.ver.outputs.cli_version }}
         run: |
-          ./scripts/build-cli.sh --arch "${{ matrix.arch }}" --version "${{ steps.ver.outputs.cli_version }}"
+          ./scripts/build-cli.sh --arch "${TARGET_ARCH}" --version "${CLI_VERSION}"
 
       - name: Upload CLI binaries artifact
         uses: actions/upload-artifact@v4
@@ -122,6 +126,9 @@ jobs:
     if: >-
       github.event_name == 'push' && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) ||
       (github.event_name == 'workflow_dispatch' && inputs.publish_lvscare)
+    permissions:
+      contents: read
+      packages: write
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
@@ -129,10 +136,12 @@ jobs:
 
       - name: Resolve registry and version
         id: meta
+        env:
+          CLI_VERSION_OVERRIDE: ${{ inputs.cli_version_override }}
         run: |
           registry_primary="$(./scripts/resolve-versions.sh --format json | python3 -c 'import json,sys; print(json.load(sys.stdin)["registry_primary"])')"
-          if [[ -n "${{ inputs.cli_version_override }}" ]]; then
-            cli_ver="${{ inputs.cli_version_override }}"
+          if [[ -n "${CLI_VERSION_OVERRIDE}" ]]; then
+            cli_ver="${CLI_VERSION_OVERRIDE}"
           elif [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
             cli_ver="${GITHUB_REF_NAME}"
           else
@@ -140,6 +149,16 @@ jobs:
           fi
           echo "registry_primary=${registry_primary}" >> "$GITHUB_OUTPUT"
           echo "cli_version=${cli_ver}" >> "$GITHUB_OUTPUT"
+
+          tags="${registry_primary}/lvscare:${cli_ver}"
+          if [[ -z "${CLI_VERSION_OVERRIDE}" && "${cli_ver}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            tags="${tags}"$'\n'"${registry_primary}/lvscare:latest"
+          fi
+          {
+            echo "tags<<EOF"
+            echo "${tags}"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Download built CLI artifacts
         uses: actions/download-artifact@v4
@@ -181,8 +200,6 @@ jobs:
           file: _output/lvscare-ctx/Dockerfile
           platforms: linux/amd64,linux/arm64
           push: true
-          tags: |
-            ${{ steps.meta.outputs.registry_primary }}/lvscare:${{ steps.meta.outputs.cli_version }}
-            ${{ steps.meta.outputs.registry_primary }}/lvscare:latest
+          tags: ${{ steps.meta.outputs.tags }}
           labels: |
             org.opencontainers.image.source=https://github.com/pokitpeng/sealos-k8s

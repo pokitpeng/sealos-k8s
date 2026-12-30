@@ -23,7 +23,7 @@ readonly CONFIG=${2:-/etc/registry}
 
 check_service stop registry
 rm -f /etc/systemd/system/registry.service
-rm -f ${BIN_DIR}/registry
+rm -f "${BIN_DIR}/registry"
 
 rm -rf "$DATA"
 rm -rf "$CONFIG"

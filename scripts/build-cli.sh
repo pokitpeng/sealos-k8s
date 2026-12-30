@@ -101,7 +101,8 @@ GIT_COMMIT="$(git -C "${REPO_ROOT}" rev-parse --short=8 HEAD 2>/dev/null || echo
 BUILD_DATE="$(date -u +'%Y-%m-%dT%H:%M:%SZ')"
 VERSION_PKG="github.com/labring/sealos/pkg/version"
 
-GO_LDFLAGS="-X ${VERSION_PKG}.gitVersion=${VERSION} -X ${VERSION_PKG}.gitCommit=${GIT_COMMIT} -X ${VERSION_PKG}.buildDate=${BUILD_DATE} -s -w"
+GO_LDFLAGS_BASE="-X ${VERSION_PKG}.gitVersion=${VERSION} -X ${VERSION_PKG}.gitCommit=${GIT_COMMIT} -X ${VERSION_PKG}.buildDate=${BUILD_DATE} -s -w"
+GO_LDFLAGS_CGO="${GO_LDFLAGS_BASE} -extldflags '-static --static'"
 GO_TAGS="containers_image_openpgp netgo exclude_graphdriver_devicemapper static osusergo exclude_graphdriver_btrfs"
 
 OUT_BIN_DIR="${OUTPUT_DIR}/bin/${OS}_${ARCH}"
@@ -153,11 +154,11 @@ for bin in ${BINS}; do
       exit 1
     }
     CGO_ENABLED=1 CC="${target_cc}" GOOS="${OS}" GOARCH="${ARCH}" \
-      go build -tags "${GO_TAGS}" -trimpath -ldflags "${GO_LDFLAGS}" \
+      go build -tags "${GO_TAGS}" -trimpath -ldflags "${GO_LDFLAGS_CGO}" \
       -o "${out_path}" "${pkg}"
   else
     CGO_ENABLED=0 GOOS="${OS}" GOARCH="${ARCH}" \
-      go build -tags "${GO_TAGS}" -trimpath -ldflags "${GO_LDFLAGS}" \
+      go build -tags "${GO_TAGS}" -trimpath -ldflags "${GO_LDFLAGS_BASE}" \
       -o "${out_path}" "${pkg}"
   fi
   chmod 0755 "${out_path}"

@@ -39,4 +39,4 @@
 
 ## 构建与测试提醒
 
-- 请勿在低配本地 `vmware` 宿主机直接执行 `go test` 或重型编译；相关构建与单元测试统一在远程 `km-test-gpu` 或 GitHub Actions 中执行（详见根目录 [`../AGENTS.md`](../AGENTS.md)）。
+- 请勿在低配开发机直接执行 `go test` 或重型编译；相关构建与单元测试统一在高配独立构建机或 GitHub Actions 中执行（详见根目录 [`../AGENTS.md`](../AGENTS.md)）。

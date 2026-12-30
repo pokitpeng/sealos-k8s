@@ -28,7 +28,6 @@ on:
 
 permissions:
   contents: read
-  packages: write
 
 env:
   GO_VERSION: "1.23.1"
@@ -49,9 +48,11 @@ jobs:
 
       - name: Resolve versions from versions.yaml
         id: resolve
+        env:
+          K8S_MINOR: ${{ inputs.k8s_minor }}
         run: |
-          build_matrix="$(./scripts/resolve-versions.sh --minor "${{ inputs.k8s_minor }}" --format matrix)"
-          manifest_matrix="$(./scripts/resolve-versions.sh --minor "${{ inputs.k8s_minor }}" --format json | python3 -c 'import json,sys; d=json.load(sys.stdin); print(json.dumps({"include":[{"minor":r["minor"],"k8s_version":r["k8s_version"]} for r in d["releases"]]}, separators=(",",":")))')"
+          build_matrix="$(./scripts/resolve-versions.sh --minor "${K8S_MINOR}" --format matrix)"
+          manifest_matrix="$(./scripts/resolve-versions.sh --minor "${K8S_MINOR}" --format json | python3 -c 'import json,sys; d=json.load(sys.stdin); print(json.dumps({"include":[{"minor":r["minor"],"k8s_version":r["k8s_version"]} for r in d["releases"]]}, separators=(",",":")))')"
           registry_primary="$(./scripts/resolve-versions.sh --format json | python3 -c 'import json,sys; print(json.load(sys.stdin)["registry_primary"])')"
           cli_version="$(./scripts/resolve-versions.sh --format json | python3 -c 'import json,sys; print(json.load(sys.stdin)["cli_version"])')"
           lvscare_image="$(./scripts/resolve-versions.sh --format json | python3 -c 'import json,sys; print(json.load(sys.stdin)["lvscare_image"])')"
@@ -92,8 +93,11 @@ jobs:
           sudo apt-get install -y gcc-aarch64-linux-gnu
 
       - name: Build CLI binaries
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
+          CLI_VERSION: ${{ needs.resolve-matrix.outputs.cli_version }}
         run: |
-          ./scripts/build-cli.sh --arch "${{ matrix.arch }}" --version "${{ needs.resolve-matrix.outputs.cli_version }}"
+          ./scripts/build-cli.sh --arch "${TARGET_ARCH}" --version "${CLI_VERSION}"
 
       - name: Upload CLI binaries
         uses: actions/upload-artifact@v4
@@ -106,6 +110,9 @@ jobs:
     name: Ensure Multi-Arch lvscare Image
     needs: [resolve-matrix, build-cli]
     if: ${{ !inputs.dry_run }}
+    permissions:
+      contents: read
+      packages: write
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
@@ -126,12 +133,15 @@ jobs:
 
       - name: Check if lvscare image already exists
         id: check
+        env:
+          REBUILD_LVSCARE: ${{ inputs.rebuild_lvscare }}
+          LVSCARE_IMAGE: ${{ needs.resolve-matrix.outputs.lvscare_image }}
         run: |
-          if [[ "${{ inputs.rebuild_lvscare }}" == "true" ]]; then
+          if [[ "${REBUILD_LVSCARE}" == "true" ]]; then
             echo "exists=false" >> "$GITHUB_OUTPUT"
-          elif docker manifest inspect "${{ needs.resolve-matrix.outputs.lvscare_image }}" >/dev/null 2>&1; then
+          elif docker manifest inspect "${LVSCARE_IMAGE}" >/dev/null 2>&1; then
             echo "exists=true" >> "$GITHUB_OUTPUT"
-            echo "Reusing existing ${{ needs.resolve-matrix.outputs.lvscare_image }}"
+            echo "Reusing existing ${LVSCARE_IMAGE}"
           else
             echo "exists=false" >> "$GITHUB_OUTPUT"
           fi
@@ -175,6 +185,9 @@ jobs:
     name: Build Rootfs (${{ matrix.k8s_version }} / ${{ matrix.arch }})
     needs: [resolve-matrix, build-cli, ensure-lvscare]
     if: always() && needs.resolve-matrix.result == 'success' && needs.build-cli.result == 'success' && (needs.ensure-lvscare.result == 'success' || needs.ensure-lvscare.result == 'skipped')
+    permissions:
+      contents: read
+      packages: write
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -190,47 +203,80 @@ jobs:
           path: _output/bin
 
       - name: Prepare CLI binary permissions
+        env:
+          TARGET_ARCH: ${{ matrix.arch }}
         run: |
           chmod +x _output/bin/k8s-cli-linux-amd64/*
-          chmod +x "_output/bin/k8s-cli-linux-${{ matrix.arch }}"/*
+          chmod +x "_output/bin/k8s-cli-linux-${TARGET_ARCH}"/*
 
       - name: Log in to GHCR (sealos)
         if: ${{ !inputs.dry_run }}
+        env:
+          GHCR_ACTOR: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          echo "${{ secrets.GITHUB_TOKEN }}" | sudo _output/bin/k8s-cli-linux-amd64/sealos login \
-            --username "${{ github.actor }}" --password-stdin ghcr.io
+          printf '%s\n' "${GHCR_TOKEN}" | sudo _output/bin/k8s-cli-linux-amd64/sealos login \
+            --username "${GHCR_ACTOR}" --password-stdin ghcr.io
 
       - name: Build Kubernetes rootfs image
+        env:
+          TARGET_MINOR: ${{ matrix.minor }}
+          TARGET_ARCH: ${{ matrix.arch }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          SMOKE_TEST: ${{ inputs.smoke_test }}
         run: |
           args=(
-            --minor "${{ matrix.minor }}"
-            --arch "${{ matrix.arch }}"
-            --cli-dir "_output/bin/k8s-cli-linux-${{ matrix.arch }}"
+            --minor "${TARGET_MINOR}"
+            --arch "${TARGET_ARCH}"
+            --cli-dir "_output/bin/k8s-cli-linux-${TARGET_ARCH}"
             --host-sealos "_output/bin/k8s-cli-linux-amd64/sealos"
           )
-          if [[ "${{ inputs.dry_run }}" == "true" ]]; then
+          if [[ "${DRY_RUN}" == "true" ]]; then
             args+=(--dry-run)
-          elif [[ "${{ inputs.smoke_test }}" != "true" || "${{ matrix.arch }}" != "amd64" ]]; then
+          elif [[ "${SMOKE_TEST}" != "true" || "${TARGET_ARCH}" != "amd64" ]]; then
             args+=(--push)
           fi
           sudo ./scripts/build-rootfs.sh "${args[@]}"
 
       - name: Optional single-node smoke test (amd64)
         if: ${{ !inputs.dry_run && inputs.smoke_test && matrix.arch == 'amd64' }}
+        env:
+          REGISTRY_PRIMARY: ${{ matrix.registry_primary }}
+          IMAGE_TAG: ${{ matrix.image_tag }}
         run: |
-          IMAGE_REF="${{ matrix.registry_primary }}/kubernetes:${{ matrix.image_tag }}-amd64"
-          IMAGE_REF_FULL="${{ matrix.registry_primary }}/kubernetes:${{ matrix.image_tag }}-${{ matrix.cli_version }}-amd64"
+          IMAGE_REF="${REGISTRY_PRIMARY}/kubernetes:${IMAGE_TAG}-amd64"
           echo "==> Smoke testing ${IMAGE_REF} on runner host"
           sudo systemctl stop docker docker.socket containerd || true
           sudo _output/bin/k8s-cli-linux-amd64/sealos run "${IMAGE_REF}" --single
-          kubectl get nodes -o wide
+
+          KUBECONFIG_PATH="/etc/kubernetes/admin.conf"
+          if ! sudo test -f "${KUBECONFIG_PATH}"; then
+            if sudo test -f "/root/.kube/config"; then
+              KUBECONFIG_PATH="/root/.kube/config"
+            else
+              echo "ERROR: neither /etc/kubernetes/admin.conf nor /root/.kube/config found after sealos run" >&2
+              sudo systemctl status containerd image-cri-shim kubelet --no-pager || true
+              exit 1
+            fi
+          fi
+
+          if ! sudo KUBECONFIG="${KUBECONFIG_PATH}" kubectl get nodes -o wide; then
+            echo "ERROR: kubectl get nodes failed with KUBECONFIG=${KUBECONFIG_PATH}" >&2
+            sudo KUBECONFIG="${KUBECONFIG_PATH}" kubectl get pods -A -o wide || true
+            sudo systemctl status containerd image-cri-shim kubelet --no-pager || true
+            sudo journalctl -u kubelet -u containerd -u image-cri-shim -n 50 --no-pager || true
+            exit 1
+          fi
+
           sudo _output/bin/k8s-cli-linux-amd64/sealos reset --force
           sudo _output/bin/k8s-cli-linux-amd64/sealos push "${IMAGE_REF}"
-          sudo _output/bin/k8s-cli-linux-amd64/sealos push "${IMAGE_REF_FULL}"
 
   push-manifest:
     name: Push Multi-Arch Manifest (${{ matrix.k8s_version }})
     needs: [resolve-matrix, build-rootfs]
+    permissions:
+      contents: read
+      packages: write
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
@@ -247,13 +293,19 @@ jobs:
 
       - name: Log in to GHCR (buildah)
         if: ${{ !inputs.dry_run }}
+        env:
+          GHCR_ACTOR: ${{ github.actor }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          echo "${{ secrets.GITHUB_TOKEN }}" | buildah login --username "${{ github.actor }}" --password-stdin ghcr.io
+          printf '%s\n' "${GHCR_TOKEN}" | buildah login --username "${GHCR_ACTOR}" --password-stdin ghcr.io
 
       - name: Create and push multi-arch manifests
+        env:
+          TARGET_MINOR: ${{ matrix.minor }}
+          DRY_RUN: ${{ inputs.dry_run }}
         run: |
-          args=(--minor "${{ matrix.minor }}" --tool auto)
-          if [[ "${{ inputs.dry_run }}" == "true" ]]; then
+          args=(--minor "${TARGET_MINOR}" --tool auto)
+          if [[ "${DRY_RUN}" == "true" ]]; then
             args+=(--dry-run)
           fi
           ./scripts/push-manifest.sh "${args[@]}"

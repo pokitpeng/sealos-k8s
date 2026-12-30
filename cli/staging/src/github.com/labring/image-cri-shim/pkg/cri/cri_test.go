@@ -71,6 +71,106 @@ func TestContainerdProcessConfigFile(t *testing.T) {
 `,
 			want: DefaultSystemdCgroupDriver,
 		},
+		{
+			name: "containerd 2.x version 3 custom non-runc default runtime systemd",
+			content: `version = 3
+[plugins.'io.containerd.cri.v1.runtime'.containerd]
+  default_runtime_name = 'crun'
+  [plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.runc.options]
+    SystemdCgroup = false
+  [plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.crun.options]
+    SystemdCgroup = true
+`,
+			want: DefaultSystemdCgroupDriver,
+		},
+		{
+			name: "containerd 2.x version 3 custom default runtime missing does not fallback to v2",
+			content: `version = 3
+[plugins.'io.containerd.cri.v1.runtime'.containerd]
+  default_runtime_name = 'crun'
+  [plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.runc.options]
+    SystemdCgroup = true
+[plugins."io.containerd.grpc.v1.cri".containerd]
+  default_runtime_name = "runc"
+  [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runc.options]
+    SystemdCgroup = true
+`,
+			want: DefaultCgroupDriver,
+		},
+		{
+			name: "containerd 2.x version 3 omitted SystemdCgroup defaults to cgroupfs",
+			content: `version = 3
+[plugins.'io.containerd.cri.v1.runtime'.containerd]
+  default_runtime_name = 'runc'
+  [plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.runc]
+    runtime_type = 'io.containerd.runc.v2'
+`,
+			want: DefaultCgroupDriver,
+		},
+		{
+			name: "v2 and v3 coexist with version 3 strictly uses v3",
+			content: `version = 3
+[plugins.'io.containerd.cri.v1.runtime'.containerd]
+  default_runtime_name = 'runc'
+  [plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.runc.options]
+    SystemdCgroup = false
+[plugins."io.containerd.grpc.v1.cri".containerd]
+  default_runtime_name = "runc"
+  [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runc.options]
+    SystemdCgroup = true
+`,
+			want: DefaultCgroupDriver,
+		},
+		{
+			name: "v2 and v3 coexist with version 2 strictly uses v2 systemd",
+			content: `version = 2
+[plugins.'io.containerd.cri.v1.runtime'.containerd]
+  default_runtime_name = 'runc'
+  [plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.runc.options]
+    SystemdCgroup = false
+[plugins."io.containerd.grpc.v1.cri".containerd]
+  default_runtime_name = "runc"
+  [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runc.options]
+    SystemdCgroup = true
+`,
+			want: DefaultSystemdCgroupDriver,
+		},
+		{
+			name: "v2 and v3 coexist with version 2 strictly uses v2 cgroupfs",
+			content: `version = 2
+[plugins.'io.containerd.cri.v1.runtime'.containerd]
+  default_runtime_name = 'runc'
+  [plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.runc.options]
+    SystemdCgroup = true
+[plugins."io.containerd.grpc.v1.cri".containerd]
+  default_runtime_name = "runc"
+  [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runc.options]
+    SystemdCgroup = false
+`,
+			want: DefaultCgroupDriver,
+		},
+		{
+			name: "version omitted prefers v3 over v2 when v3 configured",
+			content: `[plugins.'io.containerd.cri.v1.runtime'.containerd]
+  default_runtime_name = 'crun'
+  [plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.crun.options]
+    SystemdCgroup = false
+[plugins."io.containerd.grpc.v1.cri".containerd]
+  default_runtime_name = "runc"
+  [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runc.options]
+    SystemdCgroup = true
+`,
+			want: DefaultCgroupDriver,
+		},
+		{
+			name: "version omitted falls back to v2 when only v2 configured",
+			content: `[plugins."io.containerd.grpc.v1.cri".containerd]
+  default_runtime_name = "runc"
+  [plugins."io.containerd.grpc.v1.cri".containerd.runtimes.runc.options]
+    SystemdCgroup = true
+`,
+			want: DefaultSystemdCgroupDriver,
+		},
 	}
 
 	for _, tt := range tests {

@@ -231,19 +231,22 @@ func (runtime *ContainerdRuntime) processConfigFile() (string, error) {
 			} `toml:"io.containerd.grpc.v1.cri"`
 		} `toml:"plugins"`
 	}
-	detectFromCRI := func(c ContainerdCRI) (string, bool) {
+	hasCRIConfig := func(c ContainerdCRI) bool {
+		return c.DefaultRuntimeName != "" || len(c.Runtimes) > 0
+	}
+	detectFromCRI := func(c ContainerdCRI) string {
 		defaultRuntime := c.DefaultRuntimeName
 		if defaultRuntime == "" {
 			defaultRuntime = "runc"
 		}
 		containerRuntime, ok := c.Runtimes[defaultRuntime]
 		if !ok {
-			return "", false
+			return DefaultCgroupDriver
 		}
 		if containerRuntime.Options.SystemdCgroup {
-			return DefaultSystemdCgroupDriver, true
+			return DefaultSystemdCgroupDriver
 		}
-		return DefaultCgroupDriver, true
+		return DefaultCgroupDriver
 	}
 
 	config := &Config{}
@@ -256,13 +259,21 @@ func (runtime *ContainerdRuntime) processConfigFile() (string, error) {
 		if err != nil {
 			return "", err
 		}
-		// Prefer containerd 2.x (version = 3) CRI runtime plugin schema when present.
-		if driver, ok := detectFromCRI(config.Plugins.IoContainerdCriV1Runtime.Containerd); ok {
-			return driver, nil
-		}
-		// Fallback to legacy containerd 1.x (version = 2) CRI plugin schema.
-		if driver, ok := detectFromCRI(config.Plugins.IoContainerdGrpcV1Cri.Containerd); ok {
-			return driver, nil
+		v3CRI := config.Plugins.IoContainerdCriV1Runtime.Containerd
+		v2CRI := config.Plugins.IoContainerdGrpcV1Cri.Containerd
+		switch {
+		case config.Version >= 3:
+			return detectFromCRI(v3CRI), nil
+		case config.Version == 2:
+			return detectFromCRI(v2CRI), nil
+		default:
+			// Version omitted (0) or legacy: prefer v3 schema if configured, otherwise v2.
+			if hasCRIConfig(v3CRI) {
+				return detectFromCRI(v3CRI), nil
+			}
+			if hasCRIConfig(v2CRI) {
+				return detectFromCRI(v2CRI), nil
+			}
 		}
 	}
 	return DefaultCgroupDriver, nil

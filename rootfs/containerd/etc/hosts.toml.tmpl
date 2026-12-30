@@ -3,8 +3,8 @@ server = "http://{{ .registryDomain }}:{{ .registryPort }}"
 
 [host."http://{{ .registryDomain }}:{{ .registryPort }}"]
   capabilities = ["pull", "resolve", "push"]
-  skip_verify = true
 {{- if and .registryUsername .registryPassword }}
   [host."http://{{ .registryDomain }}:{{ .registryPort }}".header]
     authorization = "Basic {{ printf "%s:%s" .registryUsername .registryPassword | b64enc }}"
 {{- end }}
+

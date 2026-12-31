@@ -16,15 +16,25 @@ package registry
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
+	"github.com/google/go-containerregistry/pkg/v1/empty"
 	"github.com/google/go-containerregistry/pkg/v1/mutate"
 	"github.com/google/go-containerregistry/pkg/v1/random"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/google/go-containerregistry/pkg/v1/types"
+
+	"github.com/labring/sealos/pkg/constants"
+	"github.com/labring/sealos/pkg/exec"
+	v2 "github.com/labring/sealos/pkg/types/v1beta1"
 )
 
 func buildPlatformTestImage(t *testing.T, arch string, mediaType types.MediaType) (v1.Image, v1.Hash) {
@@ -315,4 +325,219 @@ func TestMergeMultiArchRegistryIncrementalScaleUp(t *testing.T) {
 	if beforeIdx.Digest != afterIdx.Digest {
 		t.Fatalf("expected idempotent index digest %s, got %s", beforeIdx.Digest, afterIdx.Digest)
 	}
+}
+
+func TestMergeMultiArchRegistrySkipsNonImageDescriptors(t *testing.T) {
+	ctx := context.Background()
+
+	amdDir := t.TempDir()
+	armDir := t.TempDir()
+	targetDir := t.TempDir()
+
+	// Build an OCI index containing a valid amd64 image plus non-image / nested descriptors:
+	// 1. attestation with Platform {OS: "unknown", Architecture: "unknown"}
+	// 2. artifact with Platform == nil
+	// 3. nested OCI image index (MediaType.IsIndex() == true)
+	amdImg, amdDigest := buildPlatformTestImage(t, "amd64", types.OCIManifestSchema1)
+	unknownAtt, _ := buildPlatformTestImage(t, "amd64", types.OCIManifestSchema1)
+	nilPlatArtifact, _ := buildPlatformTestImage(t, "amd64", types.OCIManifestSchema1)
+	nestedChildImg, _ := buildPlatformTestImage(t, "amd64", types.OCIManifestSchema1)
+	nestedIdx := mutate.AppendManifests(
+		mutate.IndexMediaType(empty.Index, types.OCIImageIndex),
+		mutate.IndexAddendum{
+			Add: nestedChildImg,
+			Descriptor: v1.Descriptor{
+				MediaType: types.OCIManifestSchema1,
+				Platform:  &v1.Platform{OS: "linux", Architecture: "amd64"},
+			},
+		},
+	)
+
+	noisyIndex := mutate.AppendManifests(
+		mutate.IndexMediaType(empty.Index, types.OCIImageIndex),
+		mutate.IndexAddendum{
+			Add: amdImg,
+			Descriptor: v1.Descriptor{
+				MediaType: types.OCIManifestSchema1,
+				Platform:  &v1.Platform{OS: "linux", Architecture: "amd64"},
+			},
+		},
+		mutate.IndexAddendum{
+			Add: unknownAtt,
+			Descriptor: v1.Descriptor{
+				MediaType: types.OCIManifestSchema1,
+				Platform:  &v1.Platform{OS: "unknown", Architecture: "unknown"},
+				Annotations: map[string]string{
+					"vnd.docker.reference.type": "attestation-manifest",
+				},
+			},
+		},
+		mutate.IndexAddendum{
+			Add: nilPlatArtifact,
+			Descriptor: v1.Descriptor{
+				MediaType: types.OCIManifestSchema1,
+				Platform:  nil,
+			},
+		},
+		mutate.IndexAddendum{
+			Add: nestedIdx,
+			Descriptor: v1.Descriptor{
+				MediaType: types.OCIImageIndex,
+			},
+		},
+	)
+
+	amdAddr, closeAMD, err := startLocalRegistry(ctx, amdDir)
+	if err != nil {
+		t.Fatalf("startLocalRegistry(amdDir) failed: %v", err)
+	}
+	amdRef, err := name.NewTag(fmt.Sprintf("%s/library/app:v1", amdAddr), name.Insecure)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := remote.WriteIndex(amdRef, noisyIndex); err != nil {
+		t.Fatalf("remote.WriteIndex(noisyIndex) failed: %v", err)
+	}
+	closeAMD()
+
+	armAddr, closeARM, err := startLocalRegistry(ctx, armDir)
+	if err != nil {
+		t.Fatalf("startLocalRegistry(armDir) failed: %v", err)
+	}
+	armImg, armDigest := buildPlatformTestImage(t, "arm64", types.OCIManifestSchema1)
+	pushTestImageToRegistry(t, armAddr, "library/app", "v1", armImg)
+	closeARM()
+
+	if err := mergeRegistryDirsToDir(ctx, []string{amdDir, armDir}, targetDir); err != nil {
+		t.Fatalf("mergeRegistryDirsToDir should skip unknown/nil-platform/nested-index descriptors, got error: %v", err)
+	}
+
+	targetAddr, closeTarget, err := startLocalRegistry(ctx, targetDir)
+	if err != nil {
+		t.Fatalf("startLocalRegistry(targetDir) failed: %v", err)
+	}
+	defer closeTarget()
+
+	mergedRef, err := name.NewTag(fmt.Sprintf("%s/library/app:v1", targetAddr), name.Insecure)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx, err := remote.Index(mergedRef)
+	if err != nil {
+		t.Fatalf("remote.Index(merged) failed: %v", err)
+	}
+	im, err := idx.IndexManifest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(im.Manifests) != 2 {
+		t.Fatalf("expected 2 valid platform manifests after skipping non-image descriptors, got %d", len(im.Manifests))
+	}
+
+	gotAMD, err := remote.Image(mergedRef, remote.WithPlatform(v1.Platform{OS: "linux", Architecture: "amd64"}))
+	if err != nil {
+		t.Fatalf("pull amd64 failed: %v", err)
+	}
+	if d, _ := gotAMD.Digest(); d != amdDigest {
+		t.Fatalf("amd64 digest = %s, want %s", d, amdDigest)
+	}
+	gotARM, err := remote.Image(mergedRef, remote.WithPlatform(v1.Platform{OS: "linux", Architecture: "arm64"}))
+	if err != nil {
+		t.Fatalf("pull arm64 failed: %v", err)
+	}
+	if d, _ := gotARM.Digest(); d != armDigest {
+		t.Fatalf("arm64 digest = %s, want %s", d, armDigest)
+	}
+}
+
+type mockSyncExecer struct {
+	exec.Interface
+	probeOutput string
+	probeErr    error
+	serveErr    error
+	copyCalls   atomic.Int32
+}
+
+func (m *mockSyncExecer) Cmd(_ string, command string) ([]byte, error) {
+	if strings.Contains(command, "registry serve filesystem") && strings.Contains(command, "--help") {
+		if m.probeErr != nil {
+			return nil, m.probeErr
+		}
+		return []byte(m.probeOutput), nil
+	}
+	return []byte(""), nil
+}
+
+func (m *mockSyncExecer) CmdAsyncWithContext(_ context.Context, _ string, _ ...string) error {
+	return m.serveErr
+}
+
+func (m *mockSyncExecer) Copy(_ string, _, _ string) error {
+	m.copyCalls.Add(1)
+	return nil
+}
+
+func TestSyncMergeModeFailsClosedOnSSHFallback(t *testing.T) {
+	ctx := context.Background()
+
+	mountPoint := t.TempDir()
+	regDir := filepath.Join(mountPoint, constants.RegistryDirName)
+	if err := os.MkdirAll(regDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	srcAddr, closeSrc, err := startLocalRegistry(ctx, regDir)
+	if err != nil {
+		t.Fatalf("startLocalRegistry failed: %v", err)
+	}
+	img, _ := buildPlatformTestImage(t, "arm64", types.DockerManifestSchema2)
+	pushTestImageToRegistry(t, srcAddr, "library/pause", "3.10.2", img)
+	closeSrc()
+
+	mounts := []v2.MountImage{
+		{
+			Name:       "rootfs-arm64",
+			Type:       v2.RootfsImage,
+			Arch:       "arm64",
+			MountPoint: mountPoint,
+		},
+	}
+
+	t.Run("probe_unavailable_fails_closed", func(t *testing.T) {
+		ex := &mockSyncExecer{
+			probeOutput: "",
+		}
+		syncer := NewWithMerge(testPathResolver{}, ex, mounts)
+		err := syncer.Sync(ctx, "127.0.0.2:22")
+		if err == nil {
+			t.Fatalf("expected fail-closed error when sealctl registry serve is unavailable in merge mode, got nil")
+		}
+		for _, want := range []string{"5050", "sealctl registry serve filesystem", "overwriting"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("error %q missing expected substring %q", err.Error(), want)
+			}
+		}
+		if ex.copyCalls.Load() != 0 {
+			t.Fatalf("expected 0 SSH copy calls in fail-closed merge mode, got %d", ex.copyCalls.Load())
+		}
+	})
+
+	t.Run("temporary_port_unreachable_fails_closed", func(t *testing.T) {
+		ex := &mockSyncExecer{
+			probeOutput: "--port",
+			serveErr:    errors.New("bind failed"),
+		}
+		syncer := NewWithMerge(testPathResolver{}, ex, mounts)
+		err := syncer.Sync(ctx, "127.0.0.2:22")
+		if err == nil {
+			t.Fatalf("expected fail-closed error when remote temporary registry port 5050 is unreachable in merge mode, got nil")
+		}
+		for _, want := range []string{"5050", "sealctl registry serve filesystem", "overwriting"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("error %q missing expected substring %q", err.Error(), want)
+			}
+		}
+		if ex.copyCalls.Load() != 0 {
+			t.Fatalf("expected 0 SSH copy calls in fail-closed merge mode, got %d", ex.copyCalls.Load())
+		}
+	})
 }

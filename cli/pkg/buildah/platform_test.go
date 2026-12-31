@@ -20,6 +20,7 @@ import (
 	"testing"
 
 	"github.com/containers/image/v5/manifest"
+	"github.com/containers/image/v5/transports"
 	"github.com/opencontainers/go-digest"
 	ociv1 "github.com/opencontainers/image-spec/specs-go/v1"
 )
@@ -143,5 +144,36 @@ func TestSelectDigestFromManifestList(t *testing.T) {
 	gotDockerARM, _, err := selectDigestFromManifestList(rawDocker, manifest.DockerV2ListMediaType, ociv1.Platform{OS: "linux", Architecture: "arm64"})
 	if err != nil || gotDockerARM != armDigest {
 		t.Fatalf("expected docker manifest list arm64 digest %s, got %s (err=%v)", armDigest, gotDockerARM, err)
+	}
+}
+
+func TestParseFallbackRemoteReference(t *testing.T) {
+	tests := []struct {
+		in   string
+		want string
+	}{
+		{
+			in:   "ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.36.8",
+			want: "docker://ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.36.8",
+		},
+		{
+			in:   "localhost:5000/sealos/kubernetes:v1.36.8",
+			want: "docker://localhost:5000/sealos/kubernetes:v1.36.8",
+		},
+		{
+			in:   "docker://ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.36.8",
+			want: "docker://ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.36.8",
+		},
+	}
+
+	for _, tt := range tests {
+		ref, err := parseFallbackRemoteReference(tt.in)
+		if err != nil {
+			t.Fatalf("parseFallbackRemoteReference(%q) failed: %v", tt.in, err)
+		}
+		got := transports.ImageName(ref)
+		if got != tt.want {
+			t.Errorf("parseFallbackRemoteReference(%q) = %q, want %q", tt.in, got, tt.want)
+		}
 	}
 }

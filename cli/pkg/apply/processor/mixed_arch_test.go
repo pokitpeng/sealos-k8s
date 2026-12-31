@@ -29,7 +29,10 @@ import (
 	"github.com/spf13/pflag"
 
 	"github.com/labring/sealos/pkg/buildah"
+	"github.com/labring/sealos/pkg/clusterfile"
 	"github.com/labring/sealos/pkg/exec"
+	pkgRuntime "github.com/labring/sealos/pkg/runtime"
+	k8stypes "github.com/labring/sealos/pkg/runtime/kubernetes/types"
 	v2 "github.com/labring/sealos/pkg/types/v1beta1"
 )
 
@@ -420,5 +423,208 @@ func TestScaleProcessorHomogeneousScaleUpSkipsMirrorRegistry(t *testing.T) {
 	}
 	if mirrorCalled {
 		t.Fatalf("MirrorRegistry should not be invoked during homogeneous single-arch scale-up")
+	}
+}
+
+func TestScaleProcessorArm64ClusterScaleUpAmd64ProbesMaster0(t *testing.T) {
+	k8sImg := "ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.36.8"
+	k8sAMD := "ghcr.io/pokitpeng/sealos-k8s/kubernetes@sha256:aaaa0000amd64"
+	k8sARM := "ghcr.io/pokitpeng/sealos-k8s/kubernetes@sha256:bbbb0000arm64"
+
+	cases := []struct {
+		name   string
+		mounts []v2.MountImage
+	}{
+		{
+			name: "legacy_empty_arch",
+			mounts: []v2.MountImage{
+				{
+					Name:       "existing-arm64-ctr",
+					Type:       v2.RootfsImage,
+					ImageName:  k8sImg,
+					Arch:       "",
+					MountPoint: "/mnt/arm64",
+					Labels:     map[string]string{v2.ImageKubeVersionKey: "v1.36.8"},
+				},
+			},
+		},
+		{
+			name:   "missing_status_mounts",
+			mounts: nil,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := &multiArchMockBuildah{
+				digestByImgArch: map[string]string{
+					k8sImg + "|amd64": k8sAMD,
+					k8sImg + "|arm64": k8sARM,
+				},
+			}
+			cluster := &v2.Cluster{
+				Spec: v2.ClusterSpec{
+					Image: v2.ImageList{k8sImg},
+					Hosts: []v2.Host{
+						{IPS: []string{"10.0.0.1:22"}, Roles: []string{v2.MASTER}},
+						{IPS: []string{"10.0.0.2:22"}, Roles: []string{v2.NODE}},
+					},
+				},
+				Status: v2.ClusterStatus{
+					Mounts: tc.mounts,
+				},
+			}
+
+			var probedHosts []string
+			sp := &ScaleProcessor{
+				maintenanceContext: context.Background(),
+				Buildah:            mock,
+				NodesToJoin:        []string{"10.0.0.2:22"},
+				IsScaleUp:          true,
+				detectHostsArchFn: func(_ *v2.Cluster, hosts []string) (map[string]string, []string, error) {
+					probedHosts = append([]string(nil), hosts...)
+					m := make(map[string]string, len(hosts))
+					for _, h := range hosts {
+						if h == "10.0.0.1:22" {
+							m[h] = "arm64"
+						} else {
+							m[h] = "amd64"
+						}
+					}
+					return m, []string{"amd64", "arm64"}, nil
+				},
+			}
+
+			if err := sp.prepareScaleUpMounts(cluster); err != nil {
+				t.Fatalf("prepareScaleUpMounts failed: %v", err)
+			}
+
+			probedMaster0 := false
+			for _, h := range probedHosts {
+				if h == "10.0.0.1:22" {
+					probedMaster0 = true
+					break
+				}
+			}
+			if !probedMaster0 {
+				t.Fatalf("expected master0 (10.0.0.1:22) to be probed, probedHosts=%v", probedHosts)
+			}
+			if !sp.needMirrorRegistry {
+				t.Fatalf("expected needMirrorRegistry=true when scaling arm64 cluster with amd64 node")
+			}
+			if len(cluster.Status.Mounts) != 2 {
+				t.Fatalf("expected 2 rootfs mounts (arm64 + amd64), got %d: %+v", len(cluster.Status.Mounts), cluster.Status.Mounts)
+			}
+			if cluster.GetRootfsImageByArch("arm64") == nil || cluster.GetRootfsImageByArch("amd64") == nil {
+				t.Fatalf("expected both arm64 and amd64 rootfs mounts present, got %+v", cluster.Status.Mounts)
+			}
+		})
+	}
+}
+
+type stubClusterFile struct {
+	clusterfile.Interface
+	cluster *v2.Cluster
+}
+
+func (s *stubClusterFile) GetCluster() *v2.Cluster {
+	return s.cluster
+}
+
+func (s *stubClusterFile) GetRuntimeConfig() pkgRuntime.Config {
+	return k8stypes.NewKubeadmConfig()
+}
+
+func TestInstallProcessorMixedArchGuard(t *testing.T) {
+	k8sImg := "ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.36.8"
+	newMixedCluster := func() *v2.Cluster {
+		c := &v2.Cluster{
+			Spec: v2.ClusterSpec{
+				Image: v2.ImageList{k8sImg},
+				Hosts: []v2.Host{
+					{IPS: []string{"10.0.0.1:22"}, Roles: []string{v2.MASTER}},
+					{IPS: []string{"10.0.0.2:22"}, Roles: []string{v2.NODE}},
+				},
+			},
+			Status: v2.ClusterStatus{
+				Mounts: []v2.MountImage{
+					{
+						Name:       "rootfs-amd64",
+						Type:       v2.RootfsImage,
+						ImageName:  k8sImg,
+						Arch:       "amd64",
+						MountPoint: "/mnt/amd64",
+						Labels:     map[string]string{v2.ImageKubeVersionKey: "v1.36.8"},
+					},
+					{
+						Name:       "rootfs-arm64",
+						Type:       v2.RootfsImage,
+						ImageName:  k8sImg,
+						Arch:       "arm64",
+						MountPoint: "/mnt/arm64",
+						Labels:     map[string]string{v2.ImageKubeVersionKey: "v1.36.8"},
+					},
+				},
+			},
+		}
+		c.Name = "mixed-install-test"
+		return c
+	}
+
+	t.Run("allow_app_image_and_preserve_dual_arch_rootfs", func(t *testing.T) {
+		cluster := newMixedCluster()
+		mock := &multiArchMockBuildah{}
+		ip := &InstallProcessor{
+			maintenanceContext: context.Background(),
+			ClusterFile:        &stubClusterFile{cluster: cluster},
+			Buildah:            mock,
+			NewImages:          []string{"example.com/calico:v3.29.0"},
+		}
+		if err := ip.PreProcess(cluster); err != nil {
+			t.Fatalf("expected AppImage install on mixed-arch cluster to succeed, got: %v", err)
+		}
+		if len(ip.NewMounts) != 1 || ip.NewMounts[0].Type != v2.AppImage {
+			t.Fatalf("expected 1 AppImage in NewMounts, got %+v", ip.NewMounts)
+		}
+		if cluster.GetRootfsImageByArch("amd64") == nil || cluster.GetRootfsImageByArch("arm64") == nil {
+			t.Fatalf("expected both amd64 and arm64 rootfs mounts preserved, got %+v", cluster.Status.Mounts)
+		}
+		if len(cluster.Status.Mounts) != 3 {
+			t.Fatalf("expected 3 mounts (2 rootfs + 1 app), got %d: %+v", len(cluster.Status.Mounts), cluster.Status.Mounts)
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		img  string
+	}{
+		{name: "reject_rootfs_image", img: "ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.36.9"},
+		{name: "reject_patch_image", img: "example.com/patch:v2"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cluster := newMixedCluster()
+			mock := &multiArchMockBuildah{}
+			ip := &InstallProcessor{
+				maintenanceContext: context.Background(),
+				ClusterFile:        &stubClusterFile{cluster: cluster},
+				Buildah:            mock,
+				NewImages:          []string{tc.img},
+			}
+			err := ip.PreProcess(cluster)
+			if err == nil {
+				t.Fatalf("expected error installing %s on mixed-arch cluster, got nil", tc.img)
+			}
+			for _, want := range []string{"mixed-architecture", "AppImage", "not supported"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Fatalf("error %q missing expected substring %q", err.Error(), want)
+				}
+			}
+			if len(mock.createdRefs) != 0 {
+				t.Fatalf("expected no containers created when rejected, createdRefs=%v", mock.createdRefs)
+			}
+			if len(cluster.Status.Mounts) != 2 {
+				t.Fatalf("expected original 2 rootfs mounts untouched, got %+v", cluster.Status.Mounts)
+			}
+		})
 	}
 }

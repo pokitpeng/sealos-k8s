@@ -216,13 +216,21 @@ func (e *platformNotFoundError) Error() string {
 	return e.msg
 }
 
+func parseFallbackRemoteReference(imageName string) (types.ImageReference, error) {
+	trimmed := strings.TrimSpace(imageName)
+	if alltransports.TransportFromImageName(trimmed) != nil {
+		return alltransports.ParseImageName(trimmed)
+	}
+	return alltransports.ParseImageName(FormatReferenceWithTransportName(TransportDocker, trimmed))
+}
+
 func (impl *realImpl) resolveRemoteImageForPlatform(ctx context.Context, sc *types.SystemContext, imageName string, target ociv1.Platform) (string, error) {
 	refs, err := util.ResolveNameToReferences(impl.store, sc, imageName)
 	if err != nil {
 		logger.Debug("error resolving reference %q: %v", imageName, err)
 	}
 	if len(refs) == 0 {
-		if ref, parseErr := alltransports.ParseImageName(FormatReferenceWithTransportName(TransportDocker, imageName)); parseErr == nil {
+		if ref, parseErr := parseFallbackRemoteReference(imageName); parseErr == nil {
 			refs = append(refs, ref)
 		}
 	}

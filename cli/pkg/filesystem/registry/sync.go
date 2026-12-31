@@ -115,6 +115,7 @@ func (s *impl) Sync(ctx context.Context, hosts ...string) error {
 	type syncOption struct {
 		target string
 		typ    int
+		err    error
 	}
 
 	syncOptionChan := make(chan *syncOption, len(hosts))
@@ -148,8 +149,13 @@ func (s *impl) Sync(ctx context.Context, hosts ...string) error {
 
 		registryServeCommand, ok := s.getRegistryServeCommand(hosts[i], defaultTemporaryPort)
 		if !ok {
-			logger.Debug("remote temporary registry is unsupported on host %s, fallback using ssh mode instead", hosts[i])
-			syncOptionChan <- &syncOption{target: hosts[i], typ: sshMode}
+			probeErr := fmt.Errorf("remote temporary registry (`sealctl registry serve filesystem`) is unavailable on host %s", hosts[i])
+			if useMerge {
+				logger.Warn("%v; refusing SSH fallback in merge mode", probeErr)
+			} else {
+				logger.Debug("remote temporary registry is unsupported on host %s, fallback using ssh mode instead", hosts[i])
+			}
+			syncOptionChan <- &syncOption{target: hosts[i], typ: sshMode, err: probeErr}
 			continue
 		}
 
@@ -171,15 +177,20 @@ func (s *impl) Sync(ctx context.Context, hosts ...string) error {
 		}(cmdCtx, hosts[i], registryServeCommand)
 		go func(target, ep string) {
 			if err := waitRemoteTemporaryRegistry(ctx, target, defaultTemporaryPort); err != nil {
-				logger.Warn("cannot connect to remote temporary registry %s: %v, fallback using ssh mode instead", ep, err)
-				syncOptionChan <- &syncOption{target: target, typ: sshMode}
+				connectErr := fmt.Errorf("cannot connect to remote temporary registry %s: %w", ep, err)
+				if useMerge {
+					logger.Warn("%v; refusing SSH fallback in merge mode", connectErr)
+				} else {
+					logger.Warn("cannot connect to remote temporary registry %s: %v, fallback using ssh mode instead", ep, err)
+				}
+				syncOptionChan <- &syncOption{target: target, typ: sshMode, err: connectErr}
 			} else {
 				syncOptionChan <- &syncOption{target: ep, typ: httpMode}
 			}
 		}(hosts[i], ep)
 	}
 
-	eg, _ := errgroup.WithContext(ctx)
+	eg, egCtx := errgroup.WithContext(ctx)
 	for i := 0; i < len(hosts); i++ {
 		opt, ok := <-syncOptionChan
 		if !ok {
@@ -190,9 +201,12 @@ func (s *impl) Sync(ctx context.Context, hosts ...string) error {
 			eg.Go(func() error {
 				switch targetOpt.typ {
 				case httpMode:
-					return syncMergedViaHTTP(ctx, targetOpt.target, mergedDir)
+					return syncMergedViaHTTP(egCtx, targetOpt.target, mergedDir)
 				case sshMode:
-					return syncViaSSH(ctx, s, targetOpt.target, mergedDir)
+					if targetOpt.err != nil {
+						return fmt.Errorf("cannot merge multi-arch registry images onto host %s: remote temporary HTTP registry port %s must be reachable and `sealctl registry serve filesystem` must be available (refusing SSH copy to avoid overwriting existing architecture manifests): %w", targetOpt.target, defaultTemporaryPort, targetOpt.err)
+					}
+					return fmt.Errorf("cannot merge multi-arch registry images onto host %s: remote temporary HTTP registry port %s must be reachable and `sealctl registry serve filesystem` must be available (refusing SSH copy to avoid overwriting existing architecture manifests)", targetOpt.target, defaultTemporaryPort)
 				default:
 					return nil
 				}
@@ -205,9 +219,9 @@ func (s *impl) Sync(ctx context.Context, hosts ...string) error {
 			eg.Go(func() (err error) {
 				switch targetOpt.typ {
 				case httpMode:
-					err = syncViaHTTP(ctx, targetOpt.target, registryDir)
+					err = syncViaHTTP(egCtx, targetOpt.target, registryDir)
 				case sshMode:
-					err = syncViaSSH(ctx, s, targetOpt.target, registryDir)
+					err = syncViaSSH(egCtx, s, targetOpt.target, registryDir)
 				}
 				return
 			})

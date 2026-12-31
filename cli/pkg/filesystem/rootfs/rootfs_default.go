@@ -338,18 +338,7 @@ func isRemoteArchCompatible(execer exec.Interface, host string) bool {
 		logger.Debug("failed to detect remote arch on host %s: %v", host, err)
 		return false
 	}
-	return normalizeArch(strings.TrimSpace(string(output))) == runtime.GOARCH
-}
-
-func normalizeArch(arch string) string {
-	switch arch {
-	case "x86_64", "amd64":
-		return "amd64"
-	case "aarch64", "arm64":
-		return "arm64"
-	default:
-		return arch
-	}
+	return v2.NormalizeArch(string(output)) == runtime.GOARCH
 }
 
 func shellQuote(value string) string {

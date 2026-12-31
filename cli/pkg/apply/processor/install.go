@@ -145,6 +145,10 @@ func (c *InstallProcessor) PreProcess(cluster *v2.Cluster) error {
 			imageTypes.Insert(string(v2.AppImage))
 		}
 	}
+	existingArchs, _ := existingMountArchs(cluster.Status.Mounts)
+	if len(existingArchs) > 1 && (imageTypes.Has(string(v2.RootfsImage)) || imageTypes.Has(string(v2.PatchImage))) {
+		return fmt.Errorf("installing RootfsImage or PatchImage on a mixed-architecture cluster (architectures: %s) is not supported yet; only AppImage installation is supported on mixed-arch clusters", strings.Join(existingArchs, ", "))
+	}
 	// This code ensures that `mount` always contains the latest `MountImage` instances from `cluster.Status.Mounts`
 	// and that each `(ImageName, Arch)` pair is represented by only one corresponding instance in `mounts`.
 	type mountKey struct {

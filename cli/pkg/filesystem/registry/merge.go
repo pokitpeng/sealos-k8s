@@ -148,7 +148,8 @@ func extractPlatformImages(desc *remote.Descriptor) ([]platformImageEntry, error
 		}
 		entries := make([]platformImageEntry, 0, len(im.Manifests))
 		for _, m := range im.Manifests {
-			if m.Platform != nil && (strings.EqualFold(m.Platform.OS, "unknown") || strings.EqualFold(m.Platform.Architecture, "unknown")) {
+			if m.MediaType.IsIndex() || m.Platform == nil ||
+				strings.EqualFold(m.Platform.OS, "unknown") || strings.EqualFold(m.Platform.Architecture, "unknown") {
 				continue
 			}
 			childImg, err := idx.Image(m.Digest)
@@ -156,7 +157,7 @@ func extractPlatformImages(desc *remote.Descriptor) ([]platformImageEntry, error
 				return nil, fmt.Errorf("loading child image %s from index: %w", m.Digest, err)
 			}
 			var pf v1.Platform
-			if m.Platform != nil && m.Platform.Architecture != "" {
+			if m.Platform.Architecture != "" {
 				pf = normalizeV1Platform(*m.Platform)
 			} else {
 				cfg, cfgErr := childImg.ConfigFile()

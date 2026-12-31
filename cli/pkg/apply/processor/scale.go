@@ -280,7 +280,7 @@ func (c *ScaleProcessor) prepareScaleUpMounts(cluster *v2.Cluster) error {
 
 	probeHosts := append([]string(nil), joinHosts...)
 	master0 := cluster.GetMaster0IPAndPort()
-	if hasLegacyEmpty && master0 != "" {
+	if (hasLegacyEmpty || len(existingArchs) == 0) && master0 != "" {
 		probeHosts = uniqueHostList(probeHosts, []string{master0})
 	}
 
@@ -294,14 +294,19 @@ func (c *ScaleProcessor) prepareScaleUpMounts(cluster *v2.Cluster) error {
 	}
 	c.hostArchs = hostArchs
 
-	if hasLegacyEmpty && master0 != "" {
+	if (hasLegacyEmpty || len(existingArchs) == 0) && master0 != "" {
 		if master0Arch := hostArchs[master0]; master0Arch != "" {
-			for i := range cluster.Status.Mounts {
-				if (cluster.Status.Mounts[i].IsRootFs() || cluster.Status.Mounts[i].IsPatch()) && cluster.Status.Mounts[i].Arch == "" {
-					cluster.Status.Mounts[i].Arch = master0Arch
+			if hasLegacyEmpty {
+				for i := range cluster.Status.Mounts {
+					if (cluster.Status.Mounts[i].IsRootFs() || cluster.Status.Mounts[i].IsPatch()) && cluster.Status.Mounts[i].Arch == "" {
+						cluster.Status.Mounts[i].Arch = master0Arch
+					}
 				}
+				existingArchs, _ = existingMountArchs(cluster.Status.Mounts)
 			}
-			existingArchs, _ = existingMountArchs(cluster.Status.Mounts)
+			if len(existingArchs) == 0 {
+				existingArchs = []string{master0Arch}
+			}
 		}
 	}
 

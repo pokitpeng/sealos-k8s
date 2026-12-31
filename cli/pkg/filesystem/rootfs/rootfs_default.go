@@ -44,7 +44,10 @@ import (
 )
 
 type defaultRootfs struct {
-	mounts []v2.MountImage
+	mounts        []v2.MountImage
+	hostArchs     map[string]string
+	execerFactory func(cluster *v2.Cluster) (exec.Interface, error)
+	copyDirFn     func(execer exec.Interface, host, src, dst string, filter func(fs.DirEntry) bool) error
 }
 
 func (f *defaultRootfs) MountRootfs(cluster *v2.Cluster, hosts []string) error {
@@ -55,7 +58,40 @@ func (f *defaultRootfs) UnMountRootfs(cluster *v2.Cluster, hosts []string) error
 	return f.unmountRootfs(cluster, hosts)
 }
 
+func (f *defaultRootfs) getExecer(cluster *v2.Cluster) (exec.Interface, error) {
+	if f.execerFactory != nil {
+		return f.execerFactory(cluster)
+	}
+	sshClient := ssh.NewCacheClientFromCluster(cluster, true)
+	return exec.New(sshClient)
+}
+
+func (f *defaultRootfs) resolveHostArchs(execer exec.Interface, ipList []string) (map[string]string, error) {
+	resolved := make(map[string]string, len(ipList))
+	var missing []string
+	for _, ip := range ipList {
+		if arch, ok := f.hostArchs[ip]; ok && arch != "" {
+			resolved[ip] = v2.NormalizeArch(arch)
+			continue
+		}
+		missing = append(missing, ip)
+	}
+	if len(missing) > 0 {
+		detected, _, err := exec.DetectHostsArch(execer, missing)
+		if err != nil {
+			return nil, err
+		}
+		for host, arch := range detected {
+			resolved[host] = arch
+		}
+	}
+	return resolved, nil
+}
+
 func (f *defaultRootfs) mountRootfs(cluster *v2.Cluster, ipList []string) error {
+	if len(ipList) == 0 {
+		return nil
+	}
 	pathResolver := constants.NewPathResolver(cluster.Name)
 	target := pathResolver.RootFSPath()
 	ctx := context.Background()
@@ -93,52 +129,82 @@ func (f *defaultRootfs) mountRootfs(cluster *v2.Cluster, ipList []string) error 
 		return err
 	}
 
-	sshClient := ssh.NewCacheClientFromCluster(cluster, true)
-	execer, err := exec.New(sshClient)
+	execer, err := f.getExecer(cluster)
+	if err != nil {
+		return err
+	}
+
+	hostArchMap, err := f.resolveHostArchs(execer, ipList)
 	if err != nil {
 		return err
 	}
 
 	notRegistryDirFilter := func(entry fs.DirEntry) bool { return !constants.IsRegistryDir(entry) }
 
+	copyDir := f.copyDirFn
+	if copyDir == nil {
+		copyDir = func(ex exec.Interface, host, src, dst string, filter func(fs.DirEntry) bool) error {
+			return ssh.CopyDir(ex, host, src, dst, filter)
+		}
+	}
+
 	copyFn := func(m v2.MountImage, targetHost, targetDir string) error {
-		logger.Debug("send mount image, target: %s, image: %s, type: %s", targetHost, m.ImageName, m.Type)
-		if err := ssh.CopyDir(execer, targetHost, m.MountPoint, targetDir, notRegistryDirFilter); err != nil {
+		logger.Debug("send mount image, target: %s, image: %s, arch: %s, type: %s", targetHost, m.ImageName, m.Arch, m.Type)
+		if err := copyDir(execer, targetHost, m.MountPoint, targetDir, notRegistryDirFilter); err != nil {
 			logger.Error("error occur while sending mount image %s: %v", m.Name, err)
 			return err
 		}
 		return nil
 	}
 
-	// only care about envs from rootfs
-	rootfs := cluster.GetRootfsImage()
-	// would never happened
-	if rootfs == nil {
+	// Verify cluster has at least one rootfs image.
+	fallbackRootfs := cluster.GetRootfsImage()
+	if fallbackRootfs == nil {
 		return errors.New("cannot mount a cluster without rootfs, this is an unexpected bug")
 	}
-	rootfsEnvs := v2.MergeEnvWithBuiltinKeys(rootfs.Env, *rootfs)
+	hasRootfsInMounts := false
+	for i := range f.mounts {
+		if f.mounts[i].IsRootFs() {
+			hasRootfsInMounts = true
+			break
+		}
+	}
 	localSealctlPath := findLocalSealctl()
 
 	for idx := range ipList {
 		ip := ipList[idx]
+		hostArch := hostArchMap[ip]
 		eg.Go(func() error {
 			var renderingRequired bool
+			var matchedRootfs bool
 			for i := range f.mounts {
-				if f.mounts[i].IsRootFs() || f.mounts[i].IsPatch() {
+				m := f.mounts[i]
+				if (m.IsRootFs() || m.IsPatch()) && m.MatchesArch(hostArch) {
+					if m.IsRootFs() {
+						matchedRootfs = true
+					}
 					renderingRequired = true
 					// contents in rootfs/patch type images cannot be replicated asynchronously
-					if err := copyFn(f.mounts[i], ip, target); err != nil {
+					if err := copyFn(m, ip, target); err != nil {
 						return err
 					}
 				}
 			}
+			if hasRootfsInMounts && !matchedRootfs {
+				return fmt.Errorf("no rootfs mount matches architecture %q for host %s", hostArch, ip)
+			}
 			if !renderingRequired {
 				return nil
 			}
+			hostRootfs := cluster.GetRootfsImageByArch(hostArch)
+			if hostRootfs == nil {
+				hostRootfs = fallbackRootfs
+			}
+			rootfsEnvs := v2.MergeEnvWithBuiltinKeys(hostRootfs.Env, *hostRootfs)
 			envs := envProcessor.Getenv(ip)
 			envs = maps.Merge(rootfsEnvs, envs)
 			envs[v2.ImageRunModeEnvSysKey] = strings.Join(cluster.GetRolesByIP(ip), ",")
-			if err := syncSealctlToRootfs(execer, ip, localSealctlPath, pathResolver.RootFSSealctlPath()); err != nil {
+			if err := syncSealctlToRootfsWithArch(execer, ip, hostArch, localSealctlPath, pathResolver.RootFSSealctlPath()); err != nil {
 				logger.Warn("failed to sync sealctl to %s: %v", ip, err)
 			}
 			renderCommand := getRenderCommand(pathResolver.RootFSSealctlPath(), target)
@@ -152,6 +218,7 @@ func (f *defaultRootfs) mountRootfs(cluster *v2.Cluster, ipList []string) error 
 
 	eg, _ = errgroup.WithContext(ctx)
 	master0 := cluster.GetMaster0IPAndPort()
+	master0Arch := hostArchMap[master0]
 	for idx := range f.mounts {
 		mountInfo := f.mounts[idx]
 		eg.Go(func() error {
@@ -160,7 +227,7 @@ func (f *defaultRootfs) mountRootfs(cluster *v2.Cluster, ipList []string) error 
 				if err := copyFn(mountInfo, master0, targetDir); err != nil {
 					return err
 				}
-				if err := syncSealctlToRootfs(execer, master0, localSealctlPath, pathResolver.RootFSSealctlPath()); err != nil {
+				if err := syncSealctlToRootfsWithArch(execer, master0, master0Arch, localSealctlPath, pathResolver.RootFSSealctlPath()); err != nil {
 					logger.Warn("failed to sync sealctl to %s: %v", master0, err)
 				}
 				renderCommand := getRenderCommand(pathResolver.RootFSSealctlPath(), targetDir)
@@ -220,10 +287,18 @@ func isExecutableFile(path string) bool {
 }
 
 func syncSealctlToRootfs(execer exec.Interface, host, localSealctlPath, remoteSealctlPath string) error {
+	return syncSealctlToRootfsWithArch(execer, host, "", localSealctlPath, remoteSealctlPath)
+}
+
+func syncSealctlToRootfsWithArch(execer exec.Interface, host, hostArch, localSealctlPath, remoteSealctlPath string) error {
 	if localSealctlPath == "" {
 		return nil
 	}
-	if !isRemoteArchCompatible(execer, host) {
+	if hostArch != "" {
+		if v2.NormalizeArch(hostArch) != runtime.GOARCH {
+			return nil
+		}
+	} else if !isRemoteArchCompatible(execer, host) {
 		return nil
 	}
 	if isRemoteSealctlCurrent(execer, host, localSealctlPath, remoteSealctlPath) {
@@ -306,11 +381,16 @@ func renderTemplatesWithEnv(mountDir string, ipList []string, p env.Interface, e
 	return p.RenderAll(ipList[0], mountDir, envs)
 }
 
-func newDefaultRootfs(mounts []v2.MountImage) (filesystem.Mounter, error) {
-	return &defaultRootfs{mounts: mounts}, nil
+func newDefaultRootfs(mounts []v2.MountImage, hostArchs map[string]string) (filesystem.Mounter, error) {
+	return &defaultRootfs{mounts: mounts, hostArchs: hostArchs}, nil
 }
 
 // NewRootfsMounter :according to the Metadata file content to determine what kind of Filesystem will be load.
 func NewRootfsMounter(images []v2.MountImage) (filesystem.Mounter, error) {
-	return newDefaultRootfs(images)
+	return newDefaultRootfs(images, nil)
+}
+
+// NewRootfsMounterWithArchs creates a rootfs mounter reusing pre-detected host architectures.
+func NewRootfsMounterWithArchs(images []v2.MountImage, hostArchs map[string]string) (filesystem.Mounter, error) {
+	return newDefaultRootfs(images, hostArchs)
 }

@@ -43,6 +43,8 @@ type CreateProcessor struct {
 	Runtime            runtime.Interface
 	Guest              guest.Interface
 	ExtraEnvs          map[string]string // parsing from CLI arguments
+	hostArchs          map[string]string
+	detectHostsArchFn  func(cluster *v2.Cluster, hosts []string) (map[string]string, []string, error)
 }
 
 func (c *CreateProcessor) Execute(cluster *v2.Cluster) error {
@@ -98,7 +100,22 @@ func (c *CreateProcessor) PreProcess(cluster *v2.Cluster) error {
 }
 
 func (c *CreateProcessor) preProcess(cluster *v2.Cluster) error {
-	if err := MountClusterImages(c.Buildah, cluster, false); err != nil {
+	hosts := uniqueHostList(
+		cluster.GetMasterIPAndPortList(),
+		cluster.GetNodeIPAndPortList(),
+		cluster.GetRegistryIPAndPortList(),
+	)
+	detectFn := c.detectHostsArchFn
+	if detectFn == nil {
+		detectFn = detectClusterHostsArch
+	}
+	hostArchs, archs, err := detectFn(cluster, hosts)
+	if err != nil {
+		return err
+	}
+	c.hostArchs = hostArchs
+
+	if err := MountClusterImages(c.Buildah, cluster, false, archs...); err != nil {
 		return err
 	}
 	// env in cluster.spec will be merged into every mounts object
@@ -132,8 +149,8 @@ func (c *CreateProcessor) RunConfig(cluster *v2.Cluster) error {
 
 func (c *CreateProcessor) MountRootfs(cluster *v2.Cluster) error {
 	logger.Info("Executing pipeline MountRootfs in CreateProcessor.")
-	hosts := append(cluster.GetMasterIPAndPortList(), cluster.GetNodeIPAndPortList()...)
-	fs, err := rootfs.NewRootfsMounter(cluster.Status.Mounts)
+	hosts := append(append([]string(nil), cluster.GetMasterIPAndPortList()...), cluster.GetNodeIPAndPortList()...)
+	fs, err := rootfs.NewRootfsMounterWithArchs(cluster.Status.Mounts, c.hostArchs)
 	if err != nil {
 		return err
 	}

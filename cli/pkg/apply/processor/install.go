@@ -146,10 +146,18 @@ func (c *InstallProcessor) PreProcess(cluster *v2.Cluster) error {
 		}
 	}
 	// This code ensures that `mount` always contains the latest `MountImage` instances from `cluster.Status.Mounts`
-	// and that each `ImageName` is represented by only one corresponding instance in `mounts`.
-	mountIndexes := make(map[string]int)
+	// and that each `(ImageName, Arch)` pair is represented by only one corresponding instance in `mounts`.
+	type mountKey struct {
+		imageName string
+		arch      string
+	}
+	mountIndexes := make(map[mountKey]int)
 	for i := range cluster.Status.Mounts {
-		mountIndexes[cluster.Status.Mounts[i].ImageName] = i
+		key := mountKey{
+			imageName: cluster.Status.Mounts[i].ImageName,
+			arch:      v2.NormalizeArch(cluster.Status.Mounts[i].Arch),
+		}
+		mountIndexes[key] = i
 	}
 
 	indexes := make([]int, 0)

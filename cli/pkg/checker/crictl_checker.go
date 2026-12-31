@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 	"strings"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -100,10 +101,20 @@ func (n *CRICtlChecker) Check(cluster *v2.Cluster, phase string) error {
 
 	pauseImage := ""
 	for _, mountImg := range cluster.Status.Mounts {
-		if mountImg.IsRootFs() || mountImg.IsPatch() {
+		if (mountImg.IsRootFs() || mountImg.IsPatch()) && mountImg.MatchesArch(runtime.GOARCH) {
 			if v, ok := mountImg.Env["sandboxImage"]; ok {
 				pauseImage = v
 				break
+			}
+		}
+	}
+	if pauseImage == "" {
+		for _, mountImg := range cluster.Status.Mounts {
+			if mountImg.IsRootFs() || mountImg.IsPatch() {
+				if v, ok := mountImg.Env["sandboxImage"]; ok {
+					pauseImage = v
+					break
+				}
 			}
 		}
 	}

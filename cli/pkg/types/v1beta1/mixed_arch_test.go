@@ -1,0 +1,190 @@
+// Copyright © 2026 sealos-k8s contributors.
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package v1beta1
+
+import (
+	"runtime"
+	"testing"
+
+	"sigs.k8s.io/yaml"
+)
+
+func TestMountImageArchHelpersAndDeepCopy(t *testing.T) {
+	amd := MountImage{
+		Name:       "ctr-amd64",
+		Type:       RootfsImage,
+		ImageName:  "ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.36.8",
+		Arch:       "amd64",
+		MountPoint: "/mnt/amd64",
+	}
+	arm := MountImage{
+		Name:       "ctr-arm64",
+		Type:       RootfsImage,
+		ImageName:  "ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.36.8",
+		Arch:       "arm64",
+		MountPoint: "/mnt/arm64",
+	}
+	legacy := MountImage{
+		Name:       "ctr-legacy",
+		Type:       RootfsImage,
+		ImageName:  "ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.36.8",
+		MountPoint: "/mnt/legacy",
+	}
+
+	if amd.EffectiveArch() != "amd64" {
+		t.Fatalf("expected EffectiveArch amd64, got %q", amd.EffectiveArch())
+	}
+	if arm.EffectiveArch() != "arm64" {
+		t.Fatalf("expected EffectiveArch arm64, got %q", arm.EffectiveArch())
+	}
+	if legacy.EffectiveArch() != runtime.GOARCH {
+		t.Fatalf("expected legacy EffectiveArch %q, got %q", runtime.GOARCH, legacy.EffectiveArch())
+	}
+
+	if !amd.MatchesArch("amd64") || !amd.MatchesArch("x86_64") || amd.MatchesArch("arm64") {
+		t.Fatalf("unexpected amd64 MatchesArch behavior")
+	}
+	if !arm.MatchesArch("arm64") || !arm.MatchesArch("aarch64") || arm.MatchesArch("amd64") {
+		t.Fatalf("unexpected arm64 MatchesArch behavior")
+	}
+	if !legacy.MatchesArch("amd64") || !legacy.MatchesArch("arm64") {
+		t.Fatalf("legacy mount with empty Arch must match any arch")
+	}
+
+	copied := arm.DeepCopy()
+	if copied.Arch != "arm64" {
+		t.Fatalf("DeepCopy lost Arch field: got %q", copied.Arch)
+	}
+	copied.Arch = "amd64"
+	if arm.Arch != "arm64" {
+		t.Fatalf("modifying DeepCopy mutated original")
+	}
+
+	raw, err := yaml.Marshal(&arm)
+	if err != nil {
+		t.Fatalf("marshal MountImage failed: %v", err)
+	}
+	var decoded MountImage
+	if err := yaml.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("unmarshal MountImage failed: %v", err)
+	}
+	if decoded.Arch != "arm64" {
+		t.Fatalf("YAML roundtrip lost Arch: got %q", decoded.Arch)
+	}
+}
+
+func TestReplaceRootfsImagePreservesMixedArchCoexistence(t *testing.T) {
+	cluster := &Cluster{}
+	cluster.Spec.Image = []string{
+		"ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.36.8",
+		"example/patch:v1",
+	}
+	cluster.Status.Mounts = []MountImage{
+		{
+			Name:      "ctr-amd64",
+			Type:      RootfsImage,
+			ImageName: "ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.36.8",
+			Arch:      "amd64",
+			Labels:    map[string]string{ImageKubeVersionKey: "v1.36.8"},
+		},
+		{
+			Name:      "ctr-arm64",
+			Type:      RootfsImage,
+			ImageName: "ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.36.8",
+			Arch:      "arm64",
+			Labels:    map[string]string{ImageKubeVersionKey: "v1.36.8"},
+		},
+		{
+			Name:      "patch-amd64",
+			Type:      PatchImage,
+			ImageName: "example/patch:v1",
+			Arch:      "amd64",
+		},
+		{
+			Name:      "patch-arm64",
+			Type:      PatchImage,
+			ImageName: "example/patch:v1",
+			Arch:      "arm64",
+		},
+	}
+
+	cluster.ReplaceRootfsImage()
+
+	if len(cluster.Status.Mounts) != 4 {
+		t.Fatalf("expected all 4 mixed-arch mounts preserved, got %d: %+v", len(cluster.Status.Mounts), cluster.Status.Mounts)
+	}
+	if len(cluster.Spec.Image) != 2 {
+		t.Fatalf("expected Spec.Image untouched, got %v", cluster.Spec.Image)
+	}
+	if got := cluster.GetRootfsImageByArch("amd64"); got == nil || got.Name != "ctr-amd64" {
+		t.Fatalf("GetRootfsImageByArch(amd64) = %+v", got)
+	}
+	if got := cluster.GetRootfsImageByArch("arm64"); got == nil || got.Name != "ctr-arm64" {
+		t.Fatalf("GetRootfsImageByArch(arm64) = %+v", got)
+	}
+}
+
+func TestReplaceRootfsImageUpgradesEachArchIndependently(t *testing.T) {
+	cluster := &Cluster{}
+	cluster.Spec.Image = []string{
+		"ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.35.12",
+		"ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.36.8",
+	}
+	cluster.Status.Mounts = []MountImage{
+		{
+			Name:      "old-amd64",
+			Type:      RootfsImage,
+			ImageName: "ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.35.12",
+			Arch:      "amd64",
+			Labels:    map[string]string{ImageKubeVersionKey: "v1.35.12"},
+		},
+		{
+			Name:      "old-arm64",
+			Type:      RootfsImage,
+			ImageName: "ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.35.12",
+			Arch:      "arm64",
+			Labels:    map[string]string{ImageKubeVersionKey: "v1.35.12"},
+		},
+		{
+			Name:      "new-amd64",
+			Type:      RootfsImage,
+			ImageName: "ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.36.8",
+			Arch:      "amd64",
+			Labels:    map[string]string{ImageKubeVersionKey: "v1.36.8"},
+		},
+		{
+			Name:      "new-arm64",
+			Type:      RootfsImage,
+			ImageName: "ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.36.8",
+			Arch:      "arm64",
+			Labels:    map[string]string{ImageKubeVersionKey: "v1.36.8"},
+		},
+	}
+
+	cluster.ReplaceRootfsImage()
+
+	if len(cluster.Status.Mounts) != 2 {
+		t.Fatalf("expected 2 upgraded mounts (amd64 + arm64), got %d: %+v", len(cluster.Status.Mounts), cluster.Status.Mounts)
+	}
+	if cluster.GetRootfsImageByArch("amd64").ImageName != "ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.36.8" {
+		t.Fatalf("amd64 rootfs not upgraded")
+	}
+	if cluster.GetRootfsImageByArch("arm64").ImageName != "ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.36.8" {
+		t.Fatalf("arm64 rootfs not upgraded")
+	}
+	if len(cluster.Spec.Image) != 1 || cluster.Spec.Image[0] != "ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.36.8" {
+		t.Fatalf("expected old image removed from Spec.Image, got %v", cluster.Spec.Image)
+	}
+}

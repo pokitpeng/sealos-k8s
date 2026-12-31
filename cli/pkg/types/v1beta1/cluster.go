@@ -16,6 +16,8 @@ package v1beta1
 
 import (
 	"path"
+	"runtime"
+	"strings"
 
 	"github.com/labring/sealos/pkg/version"
 	v1 "k8s.io/api/core/v1"
@@ -90,11 +92,49 @@ type MountImage struct {
 	Name       string            `json:"name"`
 	Type       ImageType         `json:"type"`
 	ImageName  string            `json:"imageName"`
+	Arch       string            `json:"arch,omitempty"`
 	MountPoint string            `json:"mountPoint"`
 	Env        map[string]string `json:"env,omitempty"`
 	Labels     map[string]string `json:"labels,omitempty"`
 	Cmd        []string          `json:"cmd,omitempty"`
 	Entrypoint []string          `json:"entrypoint,omitempty"`
+}
+
+// NormalizeArch converts common architecture aliases (x86_64/amd64, aarch64/arm64)
+// into canonical Go/OCI architecture names.
+func NormalizeArch(arch string) string {
+	switch strings.ToLower(strings.TrimSpace(arch)) {
+	case "x86_64", "amd64":
+		return string(AMD64)
+	case "aarch64", "arm64":
+		return string(ARM64)
+	default:
+		return strings.ToLower(strings.TrimSpace(arch))
+	}
+}
+
+// EffectiveArch returns the normalized architecture of the mounted image,
+// falling back to runtime.GOARCH for legacy single-arch mounts with empty Arch.
+func (m *MountImage) EffectiveArch() string {
+	if m == nil {
+		return ""
+	}
+	if m.Arch != "" {
+		return NormalizeArch(m.Arch)
+	}
+	return runtime.GOARCH
+}
+
+// MatchesArch reports whether this mount image applies to the given node architecture.
+// Legacy mounts without an explicit Arch match any architecture for backward compatibility.
+func (m *MountImage) MatchesArch(arch string) bool {
+	if m == nil {
+		return false
+	}
+	if m.Arch == "" || strings.TrimSpace(arch) == "" {
+		return true
+	}
+	return NormalizeArch(m.Arch) == NormalizeArch(arch)
 }
 
 func (m *MountImage) KubeVersion() string {

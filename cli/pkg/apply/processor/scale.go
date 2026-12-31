@@ -17,6 +17,11 @@ package processor
 import (
 	"context"
 	"fmt"
+	"sort"
+
+	ociv1 "github.com/opencontainers/image-spec/specs-go/v1"
+	"golang.org/x/exp/slices"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/labring/sealos/pkg/bootstrap"
 	"github.com/labring/sealos/pkg/buildah"
@@ -31,8 +36,8 @@ import (
 	v2 "github.com/labring/sealos/pkg/types/v1beta1"
 	fileutil "github.com/labring/sealos/pkg/utils/file"
 	"github.com/labring/sealos/pkg/utils/logger"
+	"github.com/labring/sealos/pkg/utils/maps"
 	"github.com/labring/sealos/pkg/utils/yaml"
-	"golang.org/x/sync/errgroup"
 )
 
 type ScaleProcessor struct {
@@ -47,6 +52,10 @@ type ScaleProcessor struct {
 	NodesToDelete      []string
 	IsScaleUp          bool
 	Guest              guest.Interface
+	hostArchs          map[string]string
+	needMirrorRegistry bool
+	detectHostsArchFn  func(cluster *v2.Cluster, hosts []string) (map[string]string, []string, error)
+	mirrorRegistryFn   func(cluster *v2.Cluster, mounts []v2.MountImage) error
 }
 
 func (c *ScaleProcessor) Execute(cluster *v2.Cluster) error {
@@ -76,6 +85,7 @@ func (c *ScaleProcessor) GetPipeLine() ([]func(cluster *v2.Cluster) error, error
 			c.PreProcessImage,
 			c.RunConfig,
 			c.MountRootfs,
+			c.MirrorRegistry,
 			c.Bootstrap,
 			// s.GetPhasePluginFunc(plugin.PhasePreJoin),
 			c.Join,
@@ -109,7 +119,7 @@ func (c *ScaleProcessor) skipAppMounts(allMount []v2.MountImage) []v2.MountImage
 
 func (c *ScaleProcessor) RunGuest(cluster *v2.Cluster) error {
 	logger.Info("Executing pipeline RunGuest in ScaleProcessor.")
-	hosts := append(c.MastersToJoin, c.NodesToJoin...)
+	hosts := uniqueHostList(c.MastersToJoin, c.NodesToJoin)
 	err := c.Guest.Apply(cluster, c.skipAppMounts(cluster.Status.Mounts), hosts)
 	if err != nil {
 		return fmt.Errorf("%s: %w", RunGuestFailed, err)
@@ -205,11 +215,10 @@ func (c *ScaleProcessor) preProcess(cluster *v2.Cluster) error {
 		return err
 	}
 	if c.IsScaleUp {
-		// cluster status might be overwrite by inappropriate usage, add mounts if loss.
-		if err = MountClusterImages(c.Buildah, cluster, true); err != nil {
+		if err = c.prepareScaleUpMounts(cluster); err != nil {
 			return err
 		}
-		if cluster.GetRootfsImage().KubeVersion() == "" {
+		if cluster.GetRootfsImage() == nil || cluster.GetRootfsImage().KubeVersion() == "" {
 			return fmt.Errorf("rootfs image not found kube version")
 		}
 		clusterPath := constants.Clusterfile(cluster.Name)
@@ -244,6 +253,98 @@ func (c *ScaleProcessor) preProcess(cluster *v2.Cluster) error {
 	return err
 }
 
+func existingMountArchs(mounts []v2.MountImage) ([]string, bool) {
+	archSet := make(map[string]struct{})
+	hasLegacyEmpty := false
+	for i := range mounts {
+		if !mounts[i].IsRootFs() && !mounts[i].IsPatch() {
+			continue
+		}
+		if mounts[i].Arch == "" {
+			hasLegacyEmpty = true
+			continue
+		}
+		archSet[v2.NormalizeArch(mounts[i].Arch)] = struct{}{}
+	}
+	archs := make([]string, 0, len(archSet))
+	for a := range archSet {
+		archs = append(archs, a)
+	}
+	sort.Strings(archs)
+	return archs, hasLegacyEmpty
+}
+
+func (c *ScaleProcessor) prepareScaleUpMounts(cluster *v2.Cluster) error {
+	joinHosts := uniqueHostList(c.MastersToJoin, c.NodesToJoin)
+	existingArchs, hasLegacyEmpty := existingMountArchs(cluster.Status.Mounts)
+
+	probeHosts := append([]string(nil), joinHosts...)
+	master0 := cluster.GetMaster0IPAndPort()
+	if hasLegacyEmpty && master0 != "" {
+		probeHosts = uniqueHostList(probeHosts, []string{master0})
+	}
+
+	detectFn := c.detectHostsArchFn
+	if detectFn == nil {
+		detectFn = detectClusterHostsArch
+	}
+	hostArchs, _, err := detectFn(cluster, probeHosts)
+	if err != nil {
+		return err
+	}
+	c.hostArchs = hostArchs
+
+	if hasLegacyEmpty && master0 != "" {
+		if master0Arch := hostArchs[master0]; master0Arch != "" {
+			for i := range cluster.Status.Mounts {
+				if (cluster.Status.Mounts[i].IsRootFs() || cluster.Status.Mounts[i].IsPatch()) && cluster.Status.Mounts[i].Arch == "" {
+					cluster.Status.Mounts[i].Arch = master0Arch
+				}
+			}
+			existingArchs, _ = existingMountArchs(cluster.Status.Mounts)
+		}
+	}
+
+	joinArchSet := make(map[string]struct{})
+	for _, h := range joinHosts {
+		if a := hostArchs[h]; a != "" {
+			joinArchSet[a] = struct{}{}
+		}
+	}
+	introducedNewArch := false
+	targetArchSet := make(map[string]struct{}, len(existingArchs)+len(joinArchSet))
+	for _, a := range existingArchs {
+		targetArchSet[a] = struct{}{}
+	}
+	for a := range joinArchSet {
+		if !slices.Contains(existingArchs, a) {
+			introducedNewArch = true
+		}
+		targetArchSet[a] = struct{}{}
+	}
+	targetArchs := make([]string, 0, len(targetArchSet))
+	for a := range targetArchSet {
+		targetArchs = append(targetArchs, a)
+	}
+	sort.Strings(targetArchs)
+
+	// cluster status might be overwrite by inappropriate usage, add mounts if loss.
+	if err = MountClusterImages(c.Buildah, cluster, true, targetArchs...); err != nil {
+		return err
+	}
+	if len(cluster.Spec.Env) > 0 {
+		specEnv := maps.FromSlice(cluster.Spec.Env)
+		for i := range cluster.Status.Mounts {
+			if !cluster.Status.Mounts[i].IsApplication() {
+				cluster.Status.Mounts[i].Env = maps.Merge(cluster.Status.Mounts[i].Env, specEnv)
+			}
+		}
+	}
+	allMountedArchs, _ := existingMountArchs(cluster.Status.Mounts)
+	c.needMirrorRegistry = introducedNewArch || len(allMountedArchs) > 1
+	return nil
+}
+
 func (c *ScaleProcessor) PreProcessImage(cluster *v2.Cluster) error {
 	logger.Info("Executing pipeline PreProcessImage in ScaleProcessor.")
 
@@ -253,7 +354,20 @@ func (c *ScaleProcessor) PreProcessImage(cluster *v2.Cluster) error {
 		}
 		dirs, _ := fileutil.GetAllSubDirs(mount.MountPoint)
 		if len(dirs) == 0 {
-			clusterManifest, err := c.Buildah.Create(mount.Name, mount.ImageName)
+			createRef := mount.ImageName
+			var createOpts []buildah.FlagSetter
+			if mount.Arch != "" {
+				pf := ociv1.Platform{OS: "linux", Architecture: v2.NormalizeArch(mount.Arch)}
+				if resolver, ok := c.Buildah.(buildah.PlatformImageResolver); ok {
+					resolved, err := resolver.ResolveImageForPlatform(mount.ImageName, pf)
+					if err != nil {
+						return err
+					}
+					createRef = resolved
+				}
+				createOpts = append(createOpts, buildah.WithPlatformOption(pf))
+			}
+			clusterManifest, err := c.Buildah.Create(mount.Name, createRef, createOpts...)
 			if err != nil {
 				return err
 			}
@@ -285,7 +399,7 @@ func (c *ScaleProcessor) RunConfig(cluster *v2.Cluster) error {
 
 func (c *ScaleProcessor) MountRootfs(cluster *v2.Cluster) error {
 	logger.Info("Executing pipeline MountRootfs in ScaleProcessor.")
-	hosts := append(c.MastersToJoin, c.NodesToJoin...)
+	hosts := uniqueHostList(c.MastersToJoin, c.NodesToJoin)
 	// since app type images are only sent to the first master, in
 	// cluster scaling scenario we don't need to sent app images repeatedly.
 	// so filter out rootfs/patch type
@@ -293,22 +407,43 @@ func (c *ScaleProcessor) MountRootfs(cluster *v2.Cluster) error {
 	if err != nil {
 		return err
 	}
-	fs, err := rootfs.NewRootfsMounter(mounts)
+	fs, err := rootfs.NewRootfsMounterWithArchs(mounts, c.hostArchs)
 	if err != nil {
 		return err
 	}
 	return fs.MountRootfs(cluster, hosts)
 }
 
+func (c *ScaleProcessor) MirrorRegistry(cluster *v2.Cluster) error {
+	logger.Info("Executing pipeline MirrorRegistry in ScaleProcessor.")
+	if !c.needMirrorRegistry {
+		return nil
+	}
+	mounts := c.skipAppMounts(cluster.Status.Mounts)
+	if len(mounts) == 0 {
+		return nil
+	}
+	if c.mirrorRegistryFn != nil {
+		return c.mirrorRegistryFn(cluster, mounts)
+	}
+	return MirrorRegistryWithMerge(cluster, mounts)
+}
+
 func sortAndFilterNoneApplicationMounts(cluster *v2.Cluster) ([]v2.MountImage, error) {
 	ret := make([]v2.MountImage, 0)
 	for _, img := range cluster.Spec.Image {
-		idx := getIndexOfContainerInMounts(cluster.Status.Mounts, img)
-		if idx == -1 {
-			return ret, fmt.Errorf("image %s not mount", img)
+		matched := false
+		for _, m := range cluster.Status.Mounts {
+			if m.ImageName != img {
+				continue
+			}
+			matched = true
+			if m.Type != v2.AppImage {
+				ret = append(ret, m)
+			}
 		}
-		if cluster.Status.Mounts[idx].Type != v2.AppImage {
-			ret = append(ret, cluster.Status.Mounts[idx])
+		if !matched {
+			return ret, fmt.Errorf("image %s not mount", img)
 		}
 	}
 	return ret, nil
@@ -316,14 +451,14 @@ func sortAndFilterNoneApplicationMounts(cluster *v2.Cluster) ([]v2.MountImage, e
 
 func (c *ScaleProcessor) Bootstrap(cluster *v2.Cluster) error {
 	logger.Info("Executing pipeline Bootstrap in ScaleProcessor")
-	hosts := append(c.MastersToJoin, c.NodesToJoin...)
+	hosts := uniqueHostList(c.MastersToJoin, c.NodesToJoin)
 	bs := bootstrap.New(cluster, c.maintenanceContext)
 	return bs.Apply(hosts...)
 }
 
 func (c *ScaleProcessor) UndoBootstrap(_ *v2.Cluster) error {
 	logger.Info("Executing pipeline UndoBootstrap in ScaleProcessor")
-	hosts := append(c.MastersToDelete, c.NodesToDelete...)
+	hosts := uniqueHostList(c.MastersToDelete, c.NodesToDelete)
 	bs := bootstrap.New(c.ClusterFile.GetCluster(), c.maintenanceContext)
 	return bs.Delete(hosts...)
 }

@@ -120,6 +120,45 @@ func (c *Cluster) GetRootfsImage() *MountImage {
 	return nil
 }
 
+func (c *Cluster) GetRootfsImageByArch(arch string) *MountImage {
+	if c == nil || len(c.Status.Mounts) == 0 {
+		return nil
+	}
+	if arch == "" {
+		return c.GetRootfsImage()
+	}
+	target := NormalizeArch(arch)
+	var legacy *MountImage
+	for i := range c.Status.Mounts {
+		img := c.Status.Mounts[i]
+		if !img.IsRootFs() {
+			continue
+		}
+		if img.Arch != "" && NormalizeArch(img.Arch) == target {
+			cp := img
+			return &cp
+		}
+		if img.Arch == "" && legacy == nil {
+			cp := img
+			legacy = &cp
+		}
+	}
+	return legacy
+}
+
+func (c *Cluster) GetRootfsImages() []MountImage {
+	if c == nil || len(c.Status.Mounts) == 0 {
+		return nil
+	}
+	var ret []MountImage
+	for _, img := range c.Status.Mounts {
+		if img.IsRootFs() {
+			ret = append(ret, img)
+		}
+	}
+	return ret
+}
+
 func (c *Cluster) FindImage(name string) (int, *MountImage) {
 	for i, img := range c.Status.Mounts {
 		if img.ImageName == name {
@@ -129,36 +168,89 @@ func (c *Cluster) FindImage(name string) (int, *MountImage) {
 	return -1, nil
 }
 
+func (c *Cluster) FindImageByArch(name, arch string) (int, *MountImage) {
+	target := NormalizeArch(arch)
+	for i, img := range c.Status.Mounts {
+		if img.ImageName == name && NormalizeArch(img.Arch) == target {
+			return i, &img
+		}
+	}
+	return -1, nil
+}
+
 func (c *Cluster) ReplaceRootfsImage() {
-	i1, i2 := -1, -1
-	var v1, v2 string
+	if c == nil || len(c.Status.Mounts) < 2 {
+		return
+	}
+	// Group rootfs mounts by normalized architecture so mixed-arch clusters
+	// can retain distinct amd64 and arm64 rootfs mounts for the same image.
+	var archOrder []string
+	archIndices := make(map[string][]int)
 	for i := range c.Status.Mounts {
 		img := c.Status.Mounts[i]
-		if img.IsRootFs() {
-			if v1 == "" {
-				v1, i1 = img.Labels[ImageKubeVersionKey], i
+		if !img.IsRootFs() {
+			continue
+		}
+		if img.Labels[ImageKubeVersionKey] == "" {
+			continue
+		}
+		archKey := NormalizeArch(img.Arch)
+		if _, exists := archIndices[archKey]; !exists {
+			archOrder = append(archOrder, archKey)
+		}
+		archIndices[archKey] = append(archIndices[archKey], i)
+	}
+
+	removeSet := make(map[int]bool)
+	var replacedImageNames []string
+	for _, archKey := range archOrder {
+		indices := archIndices[archKey]
+		if len(indices) < 2 {
+			continue
+		}
+		winnerIdx := indices[0]
+		winnerVer, err := semver.NewVersion(c.Status.Mounts[winnerIdx].Labels[ImageKubeVersionKey])
+		if err != nil {
+			continue
+		}
+		for _, candIdx := range indices[1:] {
+			candVer, err := semver.NewVersion(c.Status.Mounts[candIdx].Labels[ImageKubeVersionKey])
+			if err != nil {
+				continue
+			}
+			// The later image is the requested replacement, including a rebuild of
+			// the same Kubernetes version with updated lifecycle tools.
+			if winnerVer.LessThan(candVer) || winnerVer.Equal(candVer) {
+				replacedImageNames = append(replacedImageNames, c.Status.Mounts[winnerIdx].ImageName)
+				c.Status.Mounts[winnerIdx] = c.Status.Mounts[candIdx]
+				removeSet[candIdx] = true
+				winnerVer = candVer
 			} else {
-				v2, i2 = img.Labels[ImageKubeVersionKey], i
+				replacedImageNames = append(replacedImageNames, c.Status.Mounts[candIdx].ImageName)
+				removeSet[candIdx] = true
 			}
 		}
 	}
-	//if no two rootfsImages, never replace
-	if v1 == "" || v2 == "" {
+
+	if len(removeSet) == 0 {
 		return
 	}
-	sv1 := semver.MustParse(v1)
-	sv2 := semver.MustParse(v2)
-	//if version format error, never replace
-	// The later image is the requested replacement, including a rebuild of
-	// the same Kubernetes version with updated lifecycle tools.
-	if sv1.LessThan(sv2) || sv1.Equal(sv2) {
-		c.removeReplacedImage(c.Status.Mounts[i1].ImageName)
-		c.Status.Mounts[i1], c.Status.Mounts[i2] = c.Status.Mounts[i2], c.Status.Mounts[i1]
-		c.Status.Mounts = append(c.Status.Mounts[:i2], c.Status.Mounts[i2+1:]...)
-	} else if sv1.GreaterThan(sv2) {
-		c.removeReplacedImage(c.Status.Mounts[i2].ImageName)
-		c.Status.Mounts[i2], c.Status.Mounts[i1] = c.Status.Mounts[i1], c.Status.Mounts[i2]
-		c.Status.Mounts = append(c.Status.Mounts[:i1], c.Status.Mounts[i1+1:]...)
+
+	remaining := make([]MountImage, 0, len(c.Status.Mounts)-len(removeSet))
+	stillUsed := sets.NewString()
+	for i, img := range c.Status.Mounts {
+		if removeSet[i] {
+			continue
+		}
+		remaining = append(remaining, img)
+		stillUsed.Insert(img.ImageName)
+	}
+	c.Status.Mounts = remaining
+
+	for _, name := range replacedImageNames {
+		if !stillUsed.Has(name) {
+			c.removeReplacedImage(name)
+		}
 	}
 }
 

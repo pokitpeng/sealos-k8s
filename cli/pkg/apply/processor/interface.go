@@ -19,8 +19,11 @@ import (
 	"errors"
 	"fmt"
 	"path"
+	"runtime"
+	"sort"
 
 	"github.com/containers/storage"
+	ociv1 "github.com/opencontainers/image-spec/specs-go/v1"
 	"golang.org/x/exp/slices"
 
 	"github.com/labring/sealos/pkg/buildah"
@@ -102,7 +105,11 @@ func inspectImage(iist imageInspector, image string) (*buildah.InspectOutput, er
 }
 
 func OCIToImageMount(inspector imageInspector, mount *v2.MountImage) error {
-	oci, err := inspectImage(inspector, mount.ImageName)
+	return ociToImageMountFromRef(inspector, mount, mount.ImageName)
+}
+
+func ociToImageMountFromRef(inspector imageInspector, mount *v2.MountImage, inspectRef string) error {
+	oci, err := inspectImage(inspector, inspectRef)
 	if err != nil {
 		return err
 	}
@@ -136,6 +143,9 @@ func OCIToImageMount(inspector imageInspector, mount *v2.MountImage) error {
 		imageType = v2.ImageType(typeKey)
 	}
 	mount.Type = imageType
+	if mount.Arch == "" && oci.OCIv1 != nil && oci.OCIv1.Architecture != "" && (mount.IsRootFs() || mount.IsPatch()) {
+		mount.Arch = v2.NormalizeArch(oci.OCIv1.Architecture)
+	}
 	return nil
 }
 
@@ -152,7 +162,51 @@ func ConfirmDeleteNodes() error {
 	return nil
 }
 
+// DetectHostsArch probes target hosts in parallel via SSH `uname -m` and returns
+// a host->arch map and sorted deduplicated architecture list.
+func DetectHostsArch(execer exec.Interface, hosts []string) (map[string]string, []string, error) {
+	return exec.DetectHostsArch(execer, hosts)
+}
+
+func detectClusterHostsArch(cluster *v2.Cluster, hosts []string) (map[string]string, []string, error) {
+	if len(hosts) == 0 {
+		return map[string]string{}, nil, nil
+	}
+	sshClient := ssh.NewCacheClientFromCluster(cluster, true)
+	execer, err := exec.New(sshClient)
+	if err != nil {
+		return nil, nil, err
+	}
+	return exec.DetectHostsArch(execer, hosts)
+}
+
+func uniqueHostList(groups ...[]string) []string {
+	seen := make(map[string]struct{})
+	var result []string
+	for _, group := range groups {
+		for _, h := range group {
+			if h == "" {
+				continue
+			}
+			if _, ok := seen[h]; ok {
+				continue
+			}
+			seen[h] = struct{}{}
+			result = append(result, h)
+		}
+	}
+	return result
+}
+
 func MirrorRegistry(cluster *v2.Cluster, mounts []v2.MountImage) error {
+	return mirrorRegistry(cluster, mounts, false)
+}
+
+func MirrorRegistryWithMerge(cluster *v2.Cluster, mounts []v2.MountImage) error {
+	return mirrorRegistry(cluster, mounts, true)
+}
+
+func mirrorRegistry(cluster *v2.Cluster, mounts []v2.MountImage, forceMerge bool) error {
 	registries := cluster.GetRegistryIPAndPortList()
 	logger.Debug("registry nodes is: %+v", registries)
 	sshClient := ssh.NewCacheClientFromCluster(cluster, true)
@@ -160,28 +214,86 @@ func MirrorRegistry(cluster *v2.Cluster, mounts []v2.MountImage) error {
 	if err != nil {
 		return err
 	}
-	syncer := registry.New(constants.NewPathResolver(cluster.GetName()), execer, mounts)
+	var syncer = registry.New(constants.NewPathResolver(cluster.GetName()), execer, mounts)
+	if forceMerge {
+		syncer = registry.NewWithMerge(constants.NewPathResolver(cluster.GetName()), execer, mounts)
+	}
 	return syncer.Sync(context.Background(), registries...)
 }
 
-func getIndexOfContainerInMounts(mounts []v2.MountImage, imageName string) int {
+func getIndexOfContainerInMounts(mounts []v2.MountImage, imageName string, arch ...string) int {
+	targetArch := ""
+	if len(arch) > 0 {
+		targetArch = v2.NormalizeArch(arch[0])
+	}
+	legacyIdx := -1
 	for idx, m := range mounts {
-		if m.ImageName == imageName {
+		if m.ImageName != imageName {
+			continue
+		}
+		if targetArch == "" {
 			return idx
 		}
+		if m.Arch != "" && v2.NormalizeArch(m.Arch) == targetArch {
+			return idx
+		}
+		if m.Arch == "" && legacyIdx == -1 && targetArch == runtime.GOARCH {
+			legacyIdx = idx
+		}
 	}
-	return -1
+	return legacyIdx
 }
 
-func MountClusterImages(bdah buildah.Interface, cluster *v2.Cluster, skipApp bool) error {
+func normalizeTargetArchs(targetArchs []string) ([]string, bool) {
+	archSet := make(map[string]struct{})
+	for _, a := range targetArchs {
+		norm := v2.NormalizeArch(a)
+		if norm == "" {
+			continue
+		}
+		archSet[norm] = struct{}{}
+	}
+	if len(archSet) == 0 {
+		return []string{runtime.GOARCH}, false
+	}
+	archs := make([]string, 0, len(archSet))
+	for a := range archSet {
+		archs = append(archs, a)
+	}
+	sort.Strings(archs)
+	return archs, true
+}
+
+func inspectImageForArchs(bdah buildah.Interface, img string, archs []string) (*buildah.InspectOutput, error) {
+	info, err := inspectImage(bdah, img)
+	if err == nil {
+		return info, nil
+	}
+	if resolver, ok := bdah.(buildah.PlatformImageResolver); ok {
+		for _, arch := range archs {
+			resolved, resErr := resolver.ResolveImageForPlatform(img, ociv1.Platform{OS: "linux", Architecture: arch})
+			if resErr == nil && resolved != "" && resolved != img {
+				if altInfo, altErr := inspectImage(bdah, resolved); altErr == nil {
+					return altInfo, nil
+				}
+			}
+		}
+	}
+	return nil, err
+}
+
+func MountClusterImages(bdah buildah.Interface, cluster *v2.Cluster, skipApp bool, targetArchs ...string) error {
 	if cluster.Status.Mounts == nil {
 		cluster.Status.Mounts = make([]v2.MountImage, 0)
 	}
+	archs, explicitArchs := normalizeTargetArchs(targetArchs)
+	multiArch := len(archs) > 1
+
 	var hasRootfsType bool
 	activeRootfs := cluster.GetRootfsImage()
 	var obsoleteRootfs []string
 	for _, img := range cluster.Spec.Image {
-		info, err := inspectImage(bdah, img)
+		info, err := inspectImageForArchs(bdah, img, archs)
 		if err != nil {
 			if skipApp {
 				continue
@@ -189,7 +301,7 @@ func MountClusterImages(bdah buildah.Interface, cluster *v2.Cluster, skipApp boo
 			return err
 		}
 		var imageType string
-		if info.OCIv1.Config.Labels != nil {
+		if info.OCIv1 != nil && info.OCIv1.Config.Labels != nil {
 			imageType = maps.GetFromKeys(info.OCIv1.Config.Labels, v2.ImageTypeKeys...)
 			imageVersion := maps.GetFromKeys(info.OCIv1.Config.Labels, v2.ImageVersionKeys...)
 			if imageType == string(v2.RootfsImage) {
@@ -207,41 +319,110 @@ func MountClusterImages(bdah buildah.Interface, cluster *v2.Cluster, skipApp boo
 				hasRootfsType = true
 			}
 		}
-		if (imageType == "" || imageType == string(v2.AppImage)) && skipApp {
+		isApp := imageType == "" || imageType == string(v2.AppImage)
+		if isApp && skipApp {
 			// then it's an application type image
 			continue
 		}
 
-		err = bdah.Pull([]string{img}, buildah.WithPullPolicyOption(buildah.PullIfMissing.String()))
-		if err != nil {
-			return err
+		// Application images are only executed on master0 and do not need per-arch duplication.
+		if isApp {
+			err = bdah.Pull([]string{img}, buildah.WithPullPolicyOption(buildah.PullIfMissing.String()))
+			if err != nil {
+				return err
+			}
+			idx := getIndexOfContainerInMounts(cluster.Status.Mounts, img)
+			var ctrName string
+			if idx >= 0 {
+				ctrName = cluster.Status.Mounts[idx].Name
+			} else {
+				ctrName = rand.Generator(8)
+			}
+			bderInfo, err := bdah.Create(ctrName, img)
+			if err != nil {
+				return err
+			}
+			mount := &v2.MountImage{
+				Name:       bderInfo.Container,
+				ImageName:  img,
+				MountPoint: bderInfo.MountPoint,
+			}
+			if err = ociToImageMountFromRef(bdah, mount, img); err != nil {
+				return err
+			}
+			if idx >= 0 {
+				mount.Env = maps.Merge(mount.Env, cluster.Status.Mounts[idx].Env)
+				cluster.Status.Mounts[idx] = *mount
+			} else {
+				cluster.Status.Mounts = append(cluster.Status.Mounts, *mount)
+			}
+			continue
 		}
-		idx := getIndexOfContainerInMounts(cluster.Status.Mounts, img)
-		var ctrName string
-		if idx >= 0 {
-			ctrName = cluster.Status.Mounts[idx].Name
-		} else {
-			ctrName = rand.Generator(8)
-		}
-		// recreate container anyway, this function call will remount the mount point of the image
-		// since after the host reboot, the `merged` dir will become an empty dir when we using `overlayfs` as driver
-		bderInfo, err := bdah.Create(ctrName, img)
-		if err != nil {
-			return err
-		}
-		mount := &v2.MountImage{
-			Name:       bderInfo.Container,
-			ImageName:  img,
-			MountPoint: bderInfo.MountPoint,
-		}
-		if err = OCIToImageMount(bdah, mount); err != nil {
-			return err
-		}
-		if idx >= 0 {
-			mount.Env = maps.Merge(mount.Env, cluster.Status.Mounts[idx].Env)
-			cluster.Status.Mounts[idx] = *mount
-		} else {
-			cluster.Status.Mounts = append(cluster.Status.Mounts, *mount)
+
+		// Rootfs and patch images are mounted per target architecture.
+		for _, arch := range archs {
+			pullRef := img
+			pullOpts := []buildah.FlagSetter{buildah.WithPullPolicyOption(buildah.PullIfMissing.String())}
+			var createOpts []buildah.FlagSetter
+
+			inspectedArch := ""
+			if info.OCIv1 != nil {
+				inspectedArch = v2.NormalizeArch(info.OCIv1.Architecture)
+			}
+			needPlatformResolve := multiArch || arch != runtime.GOARCH || (inspectedArch != "" && inspectedArch != arch)
+			if needPlatformResolve {
+				pf := ociv1.Platform{OS: "linux", Architecture: arch}
+				if resolver, ok := bdah.(buildah.PlatformImageResolver); ok {
+					resolved, resErr := resolver.ResolveImageForPlatform(img, pf)
+					if resErr != nil {
+						return fmt.Errorf("failed to resolve image %s for linux/%s: %w", img, arch, resErr)
+					}
+					pullRef = resolved
+				}
+				platformOpt := buildah.WithPlatformOption(pf)
+				pullOpts = append(pullOpts, platformOpt)
+				createOpts = append(createOpts, platformOpt)
+			}
+
+			if err = bdah.Pull([]string{pullRef}, pullOpts...); err != nil {
+				return err
+			}
+
+			var idx int
+			if explicitArchs || multiArch || arch != runtime.GOARCH {
+				idx = getIndexOfContainerInMounts(cluster.Status.Mounts, img, arch)
+			} else {
+				idx = getIndexOfContainerInMounts(cluster.Status.Mounts, img)
+			}
+			var ctrName string
+			if idx >= 0 {
+				ctrName = cluster.Status.Mounts[idx].Name
+			} else {
+				ctrName = rand.Generator(8)
+			}
+			// recreate container anyway, this function call will remount the mount point of the image
+			// since after the host reboot, the `merged` dir will become an empty dir when we using `overlayfs` as driver
+			bderInfo, err := bdah.Create(ctrName, pullRef, createOpts...)
+			if err != nil {
+				return err
+			}
+			mount := &v2.MountImage{
+				Name:       bderInfo.Container,
+				ImageName:  img,
+				MountPoint: bderInfo.MountPoint,
+			}
+			if explicitArchs || multiArch || arch != runtime.GOARCH {
+				mount.Arch = arch
+			}
+			if err = ociToImageMountFromRef(bdah, mount, pullRef); err != nil {
+				return err
+			}
+			if idx >= 0 {
+				mount.Env = maps.Merge(mount.Env, cluster.Status.Mounts[idx].Env)
+				cluster.Status.Mounts[idx] = *mount
+			} else {
+				cluster.Status.Mounts = append(cluster.Status.Mounts, *mount)
+			}
 		}
 	}
 

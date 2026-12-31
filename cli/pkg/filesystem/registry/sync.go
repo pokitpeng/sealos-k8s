@@ -19,6 +19,7 @@ package registry
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -55,22 +56,61 @@ type impl struct {
 	pathResolver constants.PathResolver
 	execer       exec.Interface
 	mounts       []v2.MountImage
+	forceMerge   bool
+}
+
+func collectRegistryDirs(mounts []v2.MountImage) ([]string, bool) {
+	var dirs []string
+	archSet := make(map[string]struct{})
+	for i := range mounts {
+		registryDir := filepath.Join(mounts[i].MountPoint, constants.RegistryDirName)
+		if !file.IsDir(registryDir) {
+			continue
+		}
+		dirs = append(dirs, registryDir)
+		if mounts[i].Arch != "" {
+			archSet[v2.NormalizeArch(mounts[i].Arch)] = struct{}{}
+		}
+	}
+	return dirs, len(archSet) > 1
 }
 
 func shouldSkip(mounts []v2.MountImage) bool {
-	for i := range mounts {
-		if file.IsDir(filepath.Join(mounts[i].MountPoint, constants.RegistryDirName)) {
-			return false
-		}
-	}
-	return true
+	dirs, _ := collectRegistryDirs(mounts)
+	return len(dirs) == 0
 }
 
 func (s *impl) Sync(ctx context.Context, hosts ...string) error {
-	if shouldSkip(s.mounts) {
+	registryDirs, isMultiArch := collectRegistryDirs(s.mounts)
+	if len(registryDirs) == 0 {
 		return nil
 	}
+	useMerge := s.forceMerge || isMultiArch
 	logger.Info("trying default http mode to sync images to hosts %v", hosts)
+
+	var (
+		mergedDir     string
+		tempMergedDir string
+	)
+	if useMerge {
+		if len(registryDirs) > 1 {
+			var err error
+			tempMergedDir, err = os.MkdirTemp("", "sealos-merged-registry-*")
+			if err != nil {
+				return fmt.Errorf("creating temporary merged registry dir: %w", err)
+			}
+			defer func() {
+				_ = os.RemoveAll(tempMergedDir)
+			}()
+			logger.Info("merging %d architecture registry directories into multi-arch manifest index", len(registryDirs))
+			if err := mergeRegistryDirsToDir(ctx, registryDirs, tempMergedDir); err != nil {
+				return fmt.Errorf("merging multi-arch registries: %w", err)
+			}
+			mergedDir = tempMergedDir
+		} else {
+			mergedDir = registryDirs[0]
+		}
+	}
 
 	type syncOption struct {
 		target string
@@ -145,17 +185,29 @@ func (s *impl) Sync(ctx context.Context, hosts ...string) error {
 		if !ok {
 			break
 		}
-		for j := range s.mounts {
-			registryDir := filepath.Join(s.mounts[j].MountPoint, constants.RegistryDirName)
-			if !file.IsDir(registryDir) {
-				continue
-			}
-			eg.Go(func() (err error) {
-				switch opt.typ {
+		if useMerge {
+			targetOpt := opt
+			eg.Go(func() error {
+				switch targetOpt.typ {
 				case httpMode:
-					err = syncViaHTTP(ctx, opt.target, registryDir)
+					return syncMergedViaHTTP(ctx, targetOpt.target, mergedDir)
 				case sshMode:
-					err = syncViaSSH(ctx, s, opt.target, registryDir)
+					return syncViaSSH(ctx, s, targetOpt.target, mergedDir)
+				default:
+					return nil
+				}
+			})
+			continue
+		}
+		for j := range registryDirs {
+			registryDir := registryDirs[j]
+			targetOpt := opt
+			eg.Go(func() (err error) {
+				switch targetOpt.typ {
+				case httpMode:
+					err = syncViaHTTP(ctx, targetOpt.target, registryDir)
+				case sshMode:
+					err = syncViaSSH(ctx, s, targetOpt.target, registryDir)
 				}
 				return
 			})
@@ -307,5 +359,11 @@ func syncViaHTTP(ctx context.Context, target string, localDir string) error {
 }
 
 func New(pathResolver constants.PathResolver, execer exec.Interface, mounts []v2.MountImage) filesystem.RegistrySyncer {
-	return &impl{pathResolver, execer, mounts}
+	return &impl{pathResolver: pathResolver, execer: execer, mounts: mounts}
+}
+
+// NewWithMerge creates a RegistrySyncer that always merges incoming tags with any
+// existing remote tags into multi-arch Manifest Lists / OCI Image Indexes.
+func NewWithMerge(pathResolver constants.PathResolver, execer exec.Interface, mounts []v2.MountImage) filesystem.RegistrySyncer {
+	return &impl{pathResolver: pathResolver, execer: execer, mounts: mounts, forceMerge: true}
 }

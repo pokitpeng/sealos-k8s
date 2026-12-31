@@ -35,26 +35,61 @@ type Interface interface {
 	Delete(cluster *v2.Cluster) error
 }
 
-type Default struct{}
+type Default struct {
+	execerFactory func(cluster *v2.Cluster) (exec.Interface, error)
+}
 
 func NewGuestManager() (Interface, error) {
 	return &Default{}, nil
 }
 
+func (d *Default) getExecer(cluster *v2.Cluster) (exec.Interface, error) {
+	if d != nil && d.execerFactory != nil {
+		return d.execerFactory(cluster)
+	}
+	sshClient := ssh.NewCacheClientFromCluster(cluster, true)
+	return exec.New(sshClient)
+}
+
+func mountsNeedArchFilter(mounts []v2.MountImage) bool {
+	for i := range mounts {
+		if (mounts[i].IsRootFs() || mounts[i].IsPatch()) && mounts[i].Arch != "" {
+			return true
+		}
+	}
+	return false
+}
+
 func (d *Default) Apply(cluster *v2.Cluster, mounts []v2.MountImage, targetHosts []string) error {
 	envGetter := env.NewEnvProcessor(cluster)
-	sshClient := ssh.NewCacheClientFromCluster(cluster, true)
-	execer, err := exec.New(sshClient)
+	execer, err := d.getExecer(cluster)
 	if err != nil {
 		return err
 	}
 
+	var hostArchMap map[string]string
+	if mountsNeedArchFilter(mounts) && len(targetHosts) > 0 {
+		hostArchMap, _, err = exec.DetectHostsArch(execer, targetHosts)
+		if err != nil {
+			return err
+		}
+	}
+
 	for i, m := range mounts {
+		logicalIdx := i
+		if i > 0 && len(mounts) > 0 && mounts[0].ImageName != "" && m.ImageName == mounts[0].ImageName {
+			logicalIdx = 0
+		}
 		switch {
 		case m.IsRootFs(), m.IsPatch():
 			eg, ctx := errgroup.WithContext(context.Background())
 			for j := range targetHosts {
 				node := targetHosts[j]
+				if m.Arch != "" {
+					if hostArch, ok := hostArchMap[node]; ok && !m.MatchesArch(hostArch) {
+						continue
+					}
+				}
 				// Standalone control-plane binaries and services are managed
 				// by the dedicated lifecycle, so the rootfs image hooks never
 				// run on those hosts. Patch images are the supported way to
@@ -65,7 +100,7 @@ func (d *Default) Apply(cluster *v2.Cluster, mounts []v2.MountImage, targetHosts
 					continue
 				}
 				envs := withMaintenanceInherit(cluster, maps.Merge(m.Env, envGetter.Getenv(node)))
-				cmds := formalizeImageCommands(cluster, i, m, envs)
+				cmds := formalizeImageCommands(cluster, logicalIdx, m, envs)
 				eg.Go(func() error {
 					return execer.CmdAsyncWithContext(ctx, node,
 						stringsutil.RenderShellWithEnv(strings.Join(cmds, "; "), envs),
@@ -80,7 +115,7 @@ func (d *Default) Apply(cluster *v2.Cluster, mounts []v2.MountImage, targetHosts
 			envs := withMaintenanceInherit(
 				cluster, maps.Merge(m.Env, envGetter.Getenv(cluster.GetMaster0IP())),
 			)
-			cmds := formalizeImageCommands(cluster, i, m, envs)
+			cmds := formalizeImageCommands(cluster, logicalIdx, m, envs)
 			if err := execer.CmdAsync(cluster.GetMaster0IPAndPort(),
 				stringsutil.RenderShellWithEnv(strings.Join(cmds, "; "), envs),
 			); err != nil {

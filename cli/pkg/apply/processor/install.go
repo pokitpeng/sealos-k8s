@@ -135,7 +135,7 @@ func (c *InstallProcessor) ConfirmOverrideApps(_ *v2.Cluster) error {
 }
 
 func (c *InstallProcessor) resolveClusterArchs(cluster *v2.Cluster) []string {
-	existingArchs, hasLegacyEmpty := existingMountArchs(cluster.Status.Mounts)
+	existingArchs, _ := existingMountArchs(cluster.Status.Mounts)
 	if len(existingArchs) > 1 {
 		return existingArchs
 	}
@@ -144,7 +144,7 @@ func (c *InstallProcessor) resolveClusterArchs(cluster *v2.Cluster) []string {
 		cluster.GetMasterIPAndPortList(),
 		cluster.GetNodeIPAndPortList(),
 	)
-	if len(hosts) > 0 && (hasLegacyEmpty || len(existingArchs) <= 1) {
+	if len(hosts) > 0 {
 		detectFn := c.detectHostsArchFn
 		if detectFn == nil {
 			detectFn = detectClusterHostsArch
@@ -251,7 +251,6 @@ func (c *InstallProcessor) PreProcess(cluster *v2.Cluster) error {
 			cluster.Status.Mounts = removeMountsByImageName(cluster.Status.Mounts, img)
 		}
 
-		cluster.Spec.Image = stringsutil.Merge(cluster.Spec.Image, img)
 		imgType := imageTypeByName[img]
 		isApp := imgType == "" || imgType == string(v2.AppImage)
 		if isApp {
@@ -259,9 +258,11 @@ func (c *InstallProcessor) PreProcess(cluster *v2.Cluster) error {
 			if err != nil {
 				return err
 			}
+			cluster.Spec.Image = stringsutil.Merge(cluster.Spec.Image, img)
 			c.NewMounts = append(c.NewMounts, newMounts...)
 			continue
 		}
+		cluster.Spec.Image = stringsutil.Merge(cluster.Spec.Image, img)
 
 		pullRef := img
 		pullOpts := []buildah.FlagSetter{buildah.WithPullPolicyOption(buildah.PullIfMissing.String())}

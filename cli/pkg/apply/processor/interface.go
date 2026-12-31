@@ -113,6 +113,9 @@ func ociToImageMountFromRef(inspector imageInspector, mount *v2.MountImage, insp
 	if err != nil {
 		return err
 	}
+	if oci == nil || oci.OCIv1 == nil {
+		return fmt.Errorf("failed to inspect image %s: empty OCI metadata", inspectRef)
+	}
 
 	mount.Env = maps.FromSlice(oci.OCIv1.Config.Env)
 	delete(mount.Env, "PATH")
@@ -143,7 +146,7 @@ func ociToImageMountFromRef(inspector imageInspector, mount *v2.MountImage, insp
 		imageType = v2.ImageType(typeKey)
 	}
 	mount.Type = imageType
-	if mount.Arch == "" && oci.OCIv1 != nil && oci.OCIv1.Architecture != "" && (mount.IsRootFs() || mount.IsPatch()) {
+	if mount.Arch == "" && oci.OCIv1.Architecture != "" && (mount.IsRootFs() || mount.IsPatch()) {
 		mount.Arch = v2.NormalizeArch(oci.OCIv1.Architecture)
 	}
 	return nil
@@ -373,6 +376,11 @@ func mountAppImageForArchs(
 			MountPoint: bderInfo.MountPoint,
 		}
 		if err = ociToImageMountFromRef(bdah, mount, img); err != nil {
+			if idx < 0 && bderInfo.Container != "" {
+				if delErr := bdah.Delete(bderInfo.Container); delErr != nil {
+					logger.Warn("failed to cleanup container %s after app image inspect failure: %v", bderInfo.Container, delErr)
+				}
+			}
 			return nil, err
 		}
 		if idx >= 0 {
@@ -407,7 +415,23 @@ func mountAppImageForArchs(
 		return []v2.MountImage{*m}, nil
 	}
 
-	mounted := make([]v2.MountImage, 0, len(archs))
+	type stagedMount struct {
+		idx   int
+		mount v2.MountImage
+	}
+	staged := make([]stagedMount, 0, len(archs))
+	createdNewContainers := make([]string, 0, len(archs))
+	cleanupCreated := func() {
+		for _, name := range createdNewContainers {
+			if name == "" {
+				continue
+			}
+			if delErr := bdah.Delete(name); delErr != nil {
+				logger.Warn("failed to cleanup container %s after partial app image mount failure: %v", name, delErr)
+			}
+		}
+	}
+
 	for _, arch := range archs {
 		pf := ociv1.Platform{OS: "linux", Architecture: arch}
 		resolved, resErr := resolver.ResolveImageForPlatform(img, pf)
@@ -424,6 +448,7 @@ func mountAppImageForArchs(
 		createOpts := []buildah.FlagSetter{platformOpt}
 
 		if err := bdah.Pull([]string{pullRef}, pullOpts...); err != nil {
+			cleanupCreated()
 			return nil, fmt.Errorf("failed to pull app image %s for linux/%s: %w", img, arch, err)
 		}
 		idx := -1
@@ -436,7 +461,11 @@ func mountAppImageForArchs(
 		}
 		bderInfo, err := bdah.Create(ctrName, pullRef, createOpts...)
 		if err != nil {
+			cleanupCreated()
 			return nil, fmt.Errorf("failed to create container for app image %s (linux/%s): %w", img, arch, err)
+		}
+		if idx < 0 {
+			createdNewContainers = append(createdNewContainers, bderInfo.Container)
 		}
 		mount := &v2.MountImage{
 			Name:       bderInfo.Container,
@@ -445,6 +474,7 @@ func mountAppImageForArchs(
 			Arch:       arch,
 		}
 		if err = ociToImageMountFromRef(bdah, mount, pullRef); err != nil {
+			cleanupCreated()
 			return nil, err
 		}
 		if idx >= 0 {
@@ -453,21 +483,26 @@ func mountAppImageForArchs(
 		if len(extraEnvs) > 0 {
 			mount.Env = maps.Merge(mount.Env, extraEnvs)
 		}
-		if idx >= 0 {
-			cluster.Status.Mounts[idx] = *mount
-		} else {
-			cluster.Status.Mounts = upsertMountByImageAndArch(cluster.Status.Mounts, *mount)
-		}
-		mounted = append(mounted, *mount)
+		staged = append(staged, stagedMount{idx: idx, mount: *mount})
 	}
 
-	if len(mounted) == 0 {
+	if len(staged) == 0 {
 		logger.Warn("app image %s did not match any target platform %v; falling back to default image manifest", img, archs)
 		m, err := mountSingleDefault()
 		if err != nil {
 			return nil, err
 		}
 		return []v2.MountImage{*m}, nil
+	}
+
+	mounted := make([]v2.MountImage, 0, len(staged))
+	for _, item := range staged {
+		if item.idx >= 0 {
+			cluster.Status.Mounts[item.idx] = item.mount
+		} else {
+			cluster.Status.Mounts = upsertMountByImageAndArch(cluster.Status.Mounts, item.mount)
+		}
+		mounted = append(mounted, item.mount)
 	}
 
 	return mounted, nil

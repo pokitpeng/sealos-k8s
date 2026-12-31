@@ -394,6 +394,18 @@ func (c *ScaleProcessor) backfillAppImagesForNewArchs(cluster *v2.Cluster, exist
 	}
 
 	specEnv := maps.FromSlice(cluster.Spec.Env)
+	staged := make([]v2.MountImage, 0, len(appImages)*len(newArchs))
+	createdContainers := make([]string, 0, len(appImages)*len(newArchs))
+	cleanupCreated := func() {
+		for _, name := range createdContainers {
+			if name == "" {
+				continue
+			}
+			if delErr := c.Buildah.Delete(name); delErr != nil {
+				logger.Warn("failed to cleanup container %s after partial AppImage backfill failure: %v", name, delErr)
+			}
+		}
+	}
 	for _, img := range appImages {
 		for _, arch := range newArchs {
 			if findExplicitArchMountIndex(cluster.Status.Mounts, img, arch) >= 0 {
@@ -411,13 +423,16 @@ func (c *ScaleProcessor) backfillAppImagesForNewArchs(cluster *v2.Cluster, exist
 				buildah.WithPullPolicyOption(buildah.PullIfMissing.String()),
 				platformOpt,
 			); err != nil {
+				cleanupCreated()
 				return fmt.Errorf("failed to pull app image %s for linux/%s during scale-up: %w", img, arch, err)
 			}
 			ctrName := rand.Generator(8)
 			bderInfo, err := c.Buildah.Create(ctrName, pullRef, platformOpt)
 			if err != nil {
+				cleanupCreated()
 				return fmt.Errorf("failed to create container for app image %s (linux/%s) during scale-up: %w", img, arch, err)
 			}
+			createdContainers = append(createdContainers, bderInfo.Container)
 			mount := &v2.MountImage{
 				Name:       bderInfo.Container,
 				ImageName:  img,
@@ -425,14 +440,21 @@ func (c *ScaleProcessor) backfillAppImagesForNewArchs(cluster *v2.Cluster, exist
 				Arch:       arch,
 			}
 			if err = ociToImageMountFromRef(c.Buildah, mount, pullRef); err != nil {
+				cleanupCreated()
 				return err
 			}
 			if len(existingAppEnv[img]) > 0 || len(specEnv) > 0 {
-				mount.Env = maps.Merge(mount.Env, existingAppEnv[img], specEnv)
+				// Preserve user-injected envs from the existing arch mount while keeping
+				// the new arch image's own OCI default envs intact, with specEnv taking
+				// highest precedence.
+				mount.Env = maps.Merge(existingAppEnv[img], mount.Env, specEnv)
 			}
-			cluster.Status.Mounts = upsertMountByImageAndArch(cluster.Status.Mounts, *mount)
-			c.newAppMounts = append(c.newAppMounts, *mount)
+			staged = append(staged, *mount)
 		}
+	}
+	for _, m := range staged {
+		cluster.Status.Mounts = upsertMountByImageAndArch(cluster.Status.Mounts, m)
+		c.newAppMounts = append(c.newAppMounts, m)
 	}
 	return nil
 }
@@ -441,7 +463,7 @@ func (c *ScaleProcessor) PreProcessImage(cluster *v2.Cluster) error {
 	logger.Info("Executing pipeline PreProcessImage in ScaleProcessor.")
 
 	for i, mount := range cluster.Status.Mounts {
-		if mount.Type == v2.AppImage {
+		if mount.IsApplication() {
 			continue
 		}
 		dirs, _ := fileutil.GetAllSubDirs(mount.MountPoint)
@@ -506,14 +528,55 @@ func (c *ScaleProcessor) MountRootfs(cluster *v2.Cluster) error {
 	return fs.MountRootfs(cluster, hosts)
 }
 
+func (c *ScaleProcessor) multiArchAppMounts(allMount []v2.MountImage) []v2.MountImage {
+	archsByImage := make(map[string]map[string]struct{})
+	for i := range allMount {
+		if !allMount[i].IsApplication() || allMount[i].ImageName == "" {
+			continue
+		}
+		if archsByImage[allMount[i].ImageName] == nil {
+			archsByImage[allMount[i].ImageName] = make(map[string]struct{})
+		}
+		archsByImage[allMount[i].ImageName][v2.NormalizeArch(allMount[i].Arch)] = struct{}{}
+	}
+	mounts := make([]v2.MountImage, 0)
+	for _, m := range allMount {
+		if m.IsApplication() && len(archsByImage[m.ImageName]) > 1 {
+			mounts = append(mounts, *m.DeepCopy())
+		}
+	}
+	return mounts
+}
+
 func (c *ScaleProcessor) MirrorRegistry(cluster *v2.Cluster) error {
 	logger.Info("Executing pipeline MirrorRegistry in ScaleProcessor.")
 	if !c.needMirrorRegistry {
 		return nil
 	}
 	mounts := c.skipAppMounts(cluster.Status.Mounts)
-	if len(c.newAppMounts) > 0 {
-		mounts = append(mounts, c.newAppMounts...)
+	seen := make(map[string]struct{}, len(mounts))
+	mountKey := func(m v2.MountImage) string {
+		return m.ImageName + "|" + v2.NormalizeArch(m.Arch) + "|" + m.Name
+	}
+	for _, m := range mounts {
+		seen[mountKey(m)] = struct{}{}
+	}
+	// Include all persisted multi-arch AppImage mounts in addition to newly
+	// backfilled mounts so retrying after a MirrorRegistry failure remains
+	// idempotent and never drops previously backfilled AppImage architectures.
+	for _, m := range c.multiArchAppMounts(cluster.Status.Mounts) {
+		k := mountKey(m)
+		if _, ok := seen[k]; !ok {
+			seen[k] = struct{}{}
+			mounts = append(mounts, m)
+		}
+	}
+	for _, m := range c.newAppMounts {
+		k := mountKey(m)
+		if _, ok := seen[k]; !ok {
+			seen[k] = struct{}{}
+			mounts = append(mounts, *m.DeepCopy())
+		}
 	}
 	if len(mounts) == 0 {
 		return nil

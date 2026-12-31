@@ -24,6 +24,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/labring/sealos/pkg/constants"
 	"github.com/labring/sealos/pkg/exec"
 	v2 "github.com/labring/sealos/pkg/types/v1beta1"
 )
@@ -256,12 +257,13 @@ func containsString(slice []string, target string) bool {
 
 func TestMountRootfsDeduplicatesMultiArchAppImageForMaster0(t *testing.T) {
 	for _, tc := range []struct {
-		name           string
-		master0Uname   string
-		wantAppDirName string
+		name              string
+		master0Uname      string
+		wantAppDirName    string
+		wantCalicoCtrName string
 	}{
-		{name: "amd64_master0_picks_amd64_app", master0Uname: "x86_64", wantAppDirName: "amd64"},
-		{name: "arm64_master0_picks_arm64_app", master0Uname: "aarch64", wantAppDirName: "arm64"},
+		{name: "amd64_master0_picks_amd64_app", master0Uname: "x86_64", wantAppDirName: "amd64", wantCalicoCtrName: "calico-amd64"},
+		{name: "arm64_master0_picks_arm64_app", master0Uname: "aarch64", wantAppDirName: "arm64", wantCalicoCtrName: "calico-arm64"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			calicoAMDDir := filepath.Join(t.TempDir(), "amd64")
@@ -277,14 +279,14 @@ func TestMountRootfsDeduplicatesMultiArchAppImageForMaster0(t *testing.T) {
 				{
 					Name:       "calico-amd64",
 					Type:       v2.AppImage,
-					ImageName:  "uhub.service.ucloud.cn/umirror/calico:v3.27.4",
+					ImageName:  "example.com/calico:v3.27.4",
 					Arch:       "amd64",
 					MountPoint: calicoAMDDir,
 				},
 				{
 					Name:       "calico-arm64",
 					Type:       v2.AppImage,
-					ImageName:  "uhub.service.ucloud.cn/umirror/calico:v3.27.4",
+					ImageName:  "example.com/calico:v3.27.4",
 					Arch:       "arm64",
 					MountPoint: calicoARMDir,
 				},
@@ -326,14 +328,19 @@ func TestMountRootfsDeduplicatesMultiArchAppImageForMaster0(t *testing.T) {
 
 			var copyMu sync.Mutex
 			copiedByHost := make(map[string][]string)
+			copiedDstByHostAndSrc := make(map[string]map[string]string)
 			mounter := &defaultRootfs{
 				mounts: appMounts,
 				execerFactory: func(_ *v2.Cluster) (exec.Interface, error) {
 					return ex, nil
 				},
-				copyDirFn: func(_ exec.Interface, host, src, _ string, _ func(fs.DirEntry) bool) error {
+				copyDirFn: func(_ exec.Interface, host, src, dst string, _ func(fs.DirEntry) bool) error {
 					copyMu.Lock()
 					copiedByHost[host] = append(copiedByHost[host], src)
+					if copiedDstByHostAndSrc[host] == nil {
+						copiedDstByHostAndSrc[host] = make(map[string]string)
+					}
+					copiedDstByHostAndSrc[host][src] = dst
 					copyMu.Unlock()
 					return nil
 				},
@@ -359,6 +366,14 @@ func TestMountRootfsDeduplicatesMultiArchAppImageForMaster0(t *testing.T) {
 			}
 			if !containsString(masterCopies, singleAppDir) {
 				t.Fatalf("master0 missing single-arch fallback app dir %s, got %v", singleAppDir, masterCopies)
+			}
+			wantCalicoDst := constants.GetAppWorkDir(cluster.Name, tc.wantCalicoCtrName)
+			if gotDst := copiedDstByHostAndSrc["10.0.0.1:22"][wantCalicoDir]; gotDst != wantCalicoDst {
+				t.Fatalf("master0 calico copy dst = %q, want %q", gotDst, wantCalicoDst)
+			}
+			wantSingleAppDst := constants.GetAppWorkDir(cluster.Name, "openebs-amd64")
+			if gotDst := copiedDstByHostAndSrc["10.0.0.1:22"][singleAppDir]; gotDst != wantSingleAppDst {
+				t.Fatalf("master0 single-arch app copy dst = %q, want %q", gotDst, wantSingleAppDst)
 			}
 			if len(copiedByHost["10.0.0.2:22"]) != 0 {
 				t.Fatalf("worker node should not receive app dirs, got %v", copiedByHost["10.0.0.2:22"])

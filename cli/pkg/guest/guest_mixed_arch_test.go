@@ -239,14 +239,14 @@ func TestGuestApplyDeduplicatesMultiArchAppImageOnMaster0(t *testing.T) {
 				{
 					Name:      "calico-amd64",
 					Type:      v2.AppImage,
-					ImageName: "uhub.service.ucloud.cn/umirror/calico:v3.27.4",
+					ImageName: "example.com/calico:v3.27.4",
 					Arch:      "amd64",
 					Cmd:       []string{"helm upgrade --install calico-amd64"},
 				},
 				{
 					Name:      "calico-arm64",
 					Type:      v2.AppImage,
-					ImageName: "uhub.service.ucloud.cn/umirror/calico:v3.27.4",
+					ImageName: "example.com/calico:v3.27.4",
 					Arch:      "arm64",
 					Cmd:       []string{"helm upgrade --install calico-arm64"},
 				},
@@ -295,14 +295,14 @@ func TestGuestApplyDeduplicatesMultiArchAppImageOnMaster0(t *testing.T) {
 			{
 				Name:      "calico-amd64",
 				Type:      v2.AppImage,
-				ImageName: "uhub.service.ucloud.cn/umirror/calico:v3.27.4",
+				ImageName: "example.com/calico:v3.27.4",
 				Arch:      "amd64",
 				Cmd:       []string{"helm upgrade --install calico-amd64"},
 			},
 			{
 				Name:      "calico-arm64",
 				Type:      v2.AppImage,
-				ImageName: "uhub.service.ucloud.cn/umirror/calico:v3.27.4",
+				ImageName: "example.com/calico:v3.27.4",
 				Arch:      "arm64",
 				Cmd:       []string{"helm upgrade --install calico-arm64"},
 			},

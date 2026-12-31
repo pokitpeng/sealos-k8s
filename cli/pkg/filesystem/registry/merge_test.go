@@ -598,14 +598,14 @@ func TestNewWithMergeUpgradesSingleArchMaster0CalicoToMultiArchManifestList(t *t
 		{
 			Name:       "calico-amd64",
 			Type:       v2.AppImage,
-			ImageName:  "uhub.service.ucloud.cn/umirror/calico:v3.27.4",
+			ImageName:  "example.com/calico:v3.27.4",
 			Arch:       "amd64",
 			MountPoint: amdMountPoint,
 		},
 		{
 			Name:       "calico-arm64",
 			Type:       v2.AppImage,
-			ImageName:  "uhub.service.ucloud.cn/umirror/calico:v3.27.4",
+			ImageName:  "example.com/calico:v3.27.4",
 			Arch:       "arm64",
 			MountPoint: armMountPoint,
 		},

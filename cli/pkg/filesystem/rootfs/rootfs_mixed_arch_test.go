@@ -253,3 +253,116 @@ func containsString(slice []string, target string) bool {
 	}
 	return false
 }
+
+func TestMountRootfsDeduplicatesMultiArchAppImageForMaster0(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		master0Uname   string
+		wantAppDirName string
+	}{
+		{name: "amd64_master0_picks_amd64_app", master0Uname: "x86_64", wantAppDirName: "amd64"},
+		{name: "arm64_master0_picks_arm64_app", master0Uname: "aarch64", wantAppDirName: "arm64"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calicoAMDDir := filepath.Join(t.TempDir(), "amd64")
+			calicoARMDir := filepath.Join(t.TempDir(), "arm64")
+			singleAppDir := filepath.Join(t.TempDir(), "single-amd64")
+			for _, dir := range []string{calicoAMDDir, calicoARMDir, singleAppDir} {
+				if err := os.MkdirAll(filepath.Join(dir, "etc"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			appMounts := []v2.MountImage{
+				{
+					Name:       "calico-amd64",
+					Type:       v2.AppImage,
+					ImageName:  "uhub.service.ucloud.cn/umirror/calico:v3.27.4",
+					Arch:       "amd64",
+					MountPoint: calicoAMDDir,
+				},
+				{
+					Name:       "calico-arm64",
+					Type:       v2.AppImage,
+					ImageName:  "uhub.service.ucloud.cn/umirror/calico:v3.27.4",
+					Arch:       "arm64",
+					MountPoint: calicoARMDir,
+				},
+				{
+					Name:       "openebs-amd64",
+					Type:       v2.AppImage,
+					ImageName:  "example.com/openebs:v4.0",
+					Arch:       "amd64",
+					MountPoint: singleAppDir,
+				},
+			}
+
+			cluster := &v2.Cluster{
+				Spec: v2.ClusterSpec{
+					Hosts: []v2.Host{
+						{IPS: []string{"10.0.0.1:22"}, Roles: []string{v2.MASTER}},
+						{IPS: []string{"10.0.0.2:22"}, Roles: []string{v2.NODE}},
+					},
+				},
+				Status: v2.ClusterStatus{
+					Mounts: append([]v2.MountImage{
+						{
+							Name:      "rootfs-amd64",
+							Type:      v2.RootfsImage,
+							ImageName: "ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.36.8",
+							Arch:      "amd64",
+							Labels:    map[string]string{v2.ImageKubeVersionKey: "v1.36.8"},
+						},
+					}, appMounts...),
+				},
+			}
+			cluster.Name = "app-dedup-test"
+
+			ex := &mockRootfsExecer{
+				archByHost: map[string]string{
+					"10.0.0.1:22": tc.master0Uname,
+				},
+			}
+
+			var copyMu sync.Mutex
+			copiedByHost := make(map[string][]string)
+			mounter := &defaultRootfs{
+				mounts: appMounts,
+				execerFactory: func(_ *v2.Cluster) (exec.Interface, error) {
+					return ex, nil
+				},
+				copyDirFn: func(_ exec.Interface, host, src, _ string, _ func(fs.DirEntry) bool) error {
+					copyMu.Lock()
+					copiedByHost[host] = append(copiedByHost[host], src)
+					copyMu.Unlock()
+					return nil
+				},
+			}
+
+			if err := mounter.MountRootfs(cluster, []string{"10.0.0.1:22", "10.0.0.2:22"}); err != nil {
+				t.Fatalf("MountRootfs failed: %v", err)
+			}
+
+			wantCalicoDir := calicoAMDDir
+			unwantedCalicoDir := calicoARMDir
+			if tc.wantAppDirName == "arm64" {
+				wantCalicoDir = calicoARMDir
+				unwantedCalicoDir = calicoAMDDir
+			}
+
+			masterCopies := copiedByHost["10.0.0.1:22"]
+			if len(masterCopies) != 2 {
+				t.Fatalf("expected exactly 2 app dirs copied to master0 (matching calico + single-arch openebs), got %d: %v", len(masterCopies), masterCopies)
+			}
+			if !containsString(masterCopies, wantCalicoDir) || containsString(masterCopies, unwantedCalicoDir) {
+				t.Fatalf("master0 received wrong calico arch dir: got %v, want %s (not %s)", masterCopies, wantCalicoDir, unwantedCalicoDir)
+			}
+			if !containsString(masterCopies, singleAppDir) {
+				t.Fatalf("master0 missing single-arch fallback app dir %s, got %v", singleAppDir, masterCopies)
+			}
+			if len(copiedByHost["10.0.0.2:22"]) != 0 {
+				t.Fatalf("worker node should not receive app dirs, got %v", copiedByHost["10.0.0.2:22"])
+			}
+		})
+	}
+}

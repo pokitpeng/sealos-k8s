@@ -198,3 +198,127 @@ func TestGuestApplyCustomCommandAppliesToBothArchs(t *testing.T) {
 		}
 	}
 }
+
+func TestGuestApplyDeduplicatesMultiArchAppImageOnMaster0(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		master0Uname string
+		wantCtrName  string
+		wantCmd      string
+	}{
+		{
+			name:         "amd64_master0_runs_amd64_app_once",
+			master0Uname: "x86_64",
+			wantCtrName:  "calico-amd64",
+			wantCmd:      "helm upgrade --install calico-amd64",
+		},
+		{
+			name:         "arm64_master0_runs_arm64_app_once",
+			master0Uname: "aarch64",
+			wantCtrName:  "calico-arm64",
+			wantCmd:      "helm upgrade --install calico-arm64",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ex := &mockGuestExecer{
+				archByHost: map[string]string{
+					"10.0.0.1:22": tc.master0Uname,
+				},
+			}
+			cluster := &v2.Cluster{
+				Spec: v2.ClusterSpec{
+					Hosts: []v2.Host{
+						{IPS: []string{"10.0.0.1:22"}, Roles: []string{v2.MASTER}},
+						{IPS: []string{"10.0.0.2:22"}, Roles: []string{v2.NODE}},
+					},
+				},
+			}
+			cluster.Name = "app-guest-dedup"
+
+			mounts := []v2.MountImage{
+				{
+					Name:      "calico-amd64",
+					Type:      v2.AppImage,
+					ImageName: "uhub.service.ucloud.cn/umirror/calico:v3.27.4",
+					Arch:      "amd64",
+					Cmd:       []string{"helm upgrade --install calico-amd64"},
+				},
+				{
+					Name:      "calico-arm64",
+					Type:      v2.AppImage,
+					ImageName: "uhub.service.ucloud.cn/umirror/calico:v3.27.4",
+					Arch:      "arm64",
+					Cmd:       []string{"helm upgrade --install calico-arm64"},
+				},
+			}
+
+			mgr := &Default{
+				execerFactory: func(_ *v2.Cluster) (exec.Interface, error) {
+					return ex, nil
+				},
+			}
+
+			if err := mgr.Apply(cluster, mounts, []string{"10.0.0.1:22", "10.0.0.2:22"}); err != nil {
+				t.Fatalf("Guest.Apply failed: %v", err)
+			}
+
+			masterCmds := ex.executed["10.0.0.1:22"]
+			if len(masterCmds) != 1 {
+				t.Fatalf("expected calico CMD executed ONCE on master0, got %d: %v", len(masterCmds), masterCmds)
+			}
+			if !strings.Contains(masterCmds[0], tc.wantCtrName) || !strings.Contains(masterCmds[0], tc.wantCmd) {
+				t.Fatalf("master0 executed wrong mount: got %q, want ctr %q and cmd %q", masterCmds[0], tc.wantCtrName, tc.wantCmd)
+			}
+			if len(ex.executed["10.0.0.2:22"]) != 0 {
+				t.Fatalf("worker node should not execute AppImage commands, got %v", ex.executed["10.0.0.2:22"])
+			}
+		})
+	}
+
+	t.Run("arm64_master0_honors_custom_cmd_override_once", func(t *testing.T) {
+		ex := &mockGuestExecer{
+			archByHost: map[string]string{
+				"10.0.0.1:22": "aarch64",
+			},
+		}
+		cluster := &v2.Cluster{
+			Spec: v2.ClusterSpec{
+				Command: []string{"kubectl apply -f custom-calico.yaml"},
+				Hosts: []v2.Host{
+					{IPS: []string{"10.0.0.1:22"}, Roles: []string{v2.MASTER}},
+				},
+			},
+		}
+		cluster.Name = "app-guest-cmd-override"
+
+		mounts := []v2.MountImage{
+			{
+				Name:      "calico-amd64",
+				Type:      v2.AppImage,
+				ImageName: "uhub.service.ucloud.cn/umirror/calico:v3.27.4",
+				Arch:      "amd64",
+				Cmd:       []string{"helm upgrade --install calico-amd64"},
+			},
+			{
+				Name:      "calico-arm64",
+				Type:      v2.AppImage,
+				ImageName: "uhub.service.ucloud.cn/umirror/calico:v3.27.4",
+				Arch:      "arm64",
+				Cmd:       []string{"helm upgrade --install calico-arm64"},
+			},
+		}
+
+		mgr := &Default{
+			execerFactory: func(_ *v2.Cluster) (exec.Interface, error) {
+				return ex, nil
+			},
+		}
+		if err := mgr.Apply(cluster, mounts, []string{"10.0.0.1:22"}); err != nil {
+			t.Fatalf("Guest.Apply failed: %v", err)
+		}
+		cmds := ex.executed["10.0.0.1:22"]
+		if len(cmds) != 1 || !strings.Contains(cmds[0], "calico-arm64") || !strings.Contains(cmds[0], "custom-calico.yaml") {
+			t.Fatalf("expected custom override executed once via calico-arm64, got %v", cmds)
+		}
+	})
+}

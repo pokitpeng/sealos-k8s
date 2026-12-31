@@ -282,6 +282,197 @@ func inspectImageForArchs(bdah buildah.Interface, img string, archs []string) (*
 	return nil, err
 }
 
+func hasMultiArchMounts(mounts []v2.MountImage) bool {
+	archSet := make(map[string]struct{})
+	for i := range mounts {
+		if mounts[i].Arch != "" {
+			archSet[v2.NormalizeArch(mounts[i].Arch)] = struct{}{}
+		}
+	}
+	return len(archSet) > 1
+}
+
+func findExplicitArchMountIndex(mounts []v2.MountImage, imageName, arch string) int {
+	targetArch := v2.NormalizeArch(arch)
+	for idx, m := range mounts {
+		if m.ImageName == imageName && m.Arch != "" && v2.NormalizeArch(m.Arch) == targetArch {
+			return idx
+		}
+	}
+	return -1
+}
+
+func findMountsByImageName(mounts []v2.MountImage, imageName string) []v2.MountImage {
+	var ret []v2.MountImage
+	for _, m := range mounts {
+		if m.ImageName == imageName {
+			ret = append(ret, m)
+		}
+	}
+	return ret
+}
+
+func removeMountsByImageName(mounts []v2.MountImage, imageName string) []v2.MountImage {
+	ret := make([]v2.MountImage, 0, len(mounts))
+	for _, m := range mounts {
+		if m.ImageName != imageName {
+			ret = append(ret, m)
+		}
+	}
+	return ret
+}
+
+func upsertMountByImageAndArch(mounts []v2.MountImage, mount v2.MountImage) []v2.MountImage {
+	targetArch := v2.NormalizeArch(mount.Arch)
+	for idx := range mounts {
+		if mounts[idx].ImageName == mount.ImageName && v2.NormalizeArch(mounts[idx].Arch) == targetArch {
+			mounts[idx] = mount
+			return mounts
+		}
+	}
+	return append(mounts, mount)
+}
+
+// mountAppImageForArchs pulls and mounts an AppImage across targetArchs.
+// When len(archs) > 1 or the target arch differs from runtime.GOARCH, each
+// target architecture is resolved to its immutable digest via
+// PlatformImageResolver and mounted in an isolated container keyed by
+// (ImageName, Arch). Single-arch AppImages degrade gracefully: unsupported
+// platforms log a warning and are skipped, and if no target platform matches,
+// it falls back to pulling and mounting the default image manifest.
+func mountAppImageForArchs(
+	bdah buildah.Interface,
+	cluster *v2.Cluster,
+	img string,
+	archs []string,
+	reuseExisting bool,
+	extraEnvs map[string]string,
+) ([]v2.MountImage, error) {
+	multiArch := len(archs) > 1
+	needMultiPlatform := multiArch || (len(archs) == 1 && archs[0] != runtime.GOARCH)
+
+	mountSingleDefault := func() (*v2.MountImage, error) {
+		if err := bdah.Pull([]string{img}, buildah.WithPullPolicyOption(buildah.PullIfMissing.String())); err != nil {
+			return nil, err
+		}
+		idx := -1
+		if reuseExisting {
+			idx = getIndexOfContainerInMounts(cluster.Status.Mounts, img)
+		}
+		ctrName := rand.Generator(8)
+		if idx >= 0 {
+			ctrName = cluster.Status.Mounts[idx].Name
+		}
+		bderInfo, err := bdah.Create(ctrName, img)
+		if err != nil {
+			return nil, err
+		}
+		mount := &v2.MountImage{
+			Name:       bderInfo.Container,
+			ImageName:  img,
+			MountPoint: bderInfo.MountPoint,
+		}
+		if err = ociToImageMountFromRef(bdah, mount, img); err != nil {
+			return nil, err
+		}
+		if idx >= 0 {
+			mount.Env = maps.Merge(mount.Env, cluster.Status.Mounts[idx].Env)
+		}
+		if len(extraEnvs) > 0 {
+			mount.Env = maps.Merge(mount.Env, extraEnvs)
+		}
+		if idx >= 0 {
+			cluster.Status.Mounts[idx] = *mount
+		} else {
+			cluster.Status.Mounts = upsertMountByImageAndArch(cluster.Status.Mounts, *mount)
+		}
+		return mount, nil
+	}
+
+	if !needMultiPlatform {
+		m, err := mountSingleDefault()
+		if err != nil {
+			return nil, err
+		}
+		return []v2.MountImage{*m}, nil
+	}
+
+	resolver, hasResolver := bdah.(buildah.PlatformImageResolver)
+	if !hasResolver {
+		logger.Warn("buildah client does not support multi-platform resolution for app image %s; falling back to default image manifest", img)
+		m, err := mountSingleDefault()
+		if err != nil {
+			return nil, err
+		}
+		return []v2.MountImage{*m}, nil
+	}
+
+	mounted := make([]v2.MountImage, 0, len(archs))
+	for _, arch := range archs {
+		pf := ociv1.Platform{OS: "linux", Architecture: arch}
+		resolved, resErr := resolver.ResolveImageForPlatform(img, pf)
+		if resErr != nil {
+			logger.Warn("app image %s does not provide platform linux/%s (%v); skipping extra arch mirror", img, arch, resErr)
+			continue
+		}
+		pullRef := resolved
+		platformOpt := buildah.WithPlatformOption(pf)
+		pullOpts := []buildah.FlagSetter{
+			buildah.WithPullPolicyOption(buildah.PullIfMissing.String()),
+			platformOpt,
+		}
+		createOpts := []buildah.FlagSetter{platformOpt}
+
+		if err := bdah.Pull([]string{pullRef}, pullOpts...); err != nil {
+			return nil, fmt.Errorf("failed to pull app image %s for linux/%s: %w", img, arch, err)
+		}
+		idx := -1
+		if reuseExisting {
+			idx = getIndexOfContainerInMounts(cluster.Status.Mounts, img, arch)
+		}
+		ctrName := rand.Generator(8)
+		if idx >= 0 {
+			ctrName = cluster.Status.Mounts[idx].Name
+		}
+		bderInfo, err := bdah.Create(ctrName, pullRef, createOpts...)
+		if err != nil {
+			return nil, fmt.Errorf("failed to create container for app image %s (linux/%s): %w", img, arch, err)
+		}
+		mount := &v2.MountImage{
+			Name:       bderInfo.Container,
+			ImageName:  img,
+			MountPoint: bderInfo.MountPoint,
+			Arch:       arch,
+		}
+		if err = ociToImageMountFromRef(bdah, mount, pullRef); err != nil {
+			return nil, err
+		}
+		if idx >= 0 {
+			mount.Env = maps.Merge(mount.Env, cluster.Status.Mounts[idx].Env)
+		}
+		if len(extraEnvs) > 0 {
+			mount.Env = maps.Merge(mount.Env, extraEnvs)
+		}
+		if idx >= 0 {
+			cluster.Status.Mounts[idx] = *mount
+		} else {
+			cluster.Status.Mounts = upsertMountByImageAndArch(cluster.Status.Mounts, *mount)
+		}
+		mounted = append(mounted, *mount)
+	}
+
+	if len(mounted) == 0 {
+		logger.Warn("app image %s did not match any target platform %v; falling back to default image manifest", img, archs)
+		m, err := mountSingleDefault()
+		if err != nil {
+			return nil, err
+		}
+		return []v2.MountImage{*m}, nil
+	}
+
+	return mounted, nil
+}
+
 func MountClusterImages(bdah buildah.Interface, cluster *v2.Cluster, skipApp bool, targetArchs ...string) error {
 	if cluster.Status.Mounts == nil {
 		cluster.Status.Mounts = make([]v2.MountImage, 0)
@@ -325,36 +516,13 @@ func MountClusterImages(bdah buildah.Interface, cluster *v2.Cluster, skipApp boo
 			continue
 		}
 
-		// Application images are only executed on master0 and do not need per-arch duplication.
+		// Application images may carry per-arch offline container images in
+		// registry/ (e.g. Calico/Cilium/OpenEBS). On multi-arch or cross-arch
+		// clusters, pull/mount each supported architecture with graceful
+		// fallback for single-arch AppImages.
 		if isApp {
-			err = bdah.Pull([]string{img}, buildah.WithPullPolicyOption(buildah.PullIfMissing.String()))
-			if err != nil {
+			if _, err = mountAppImageForArchs(bdah, cluster, img, archs, true, nil); err != nil {
 				return err
-			}
-			idx := getIndexOfContainerInMounts(cluster.Status.Mounts, img)
-			var ctrName string
-			if idx >= 0 {
-				ctrName = cluster.Status.Mounts[idx].Name
-			} else {
-				ctrName = rand.Generator(8)
-			}
-			bderInfo, err := bdah.Create(ctrName, img)
-			if err != nil {
-				return err
-			}
-			mount := &v2.MountImage{
-				Name:       bderInfo.Container,
-				ImageName:  img,
-				MountPoint: bderInfo.MountPoint,
-			}
-			if err = ociToImageMountFromRef(bdah, mount, img); err != nil {
-				return err
-			}
-			if idx >= 0 {
-				mount.Env = maps.Merge(mount.Env, cluster.Status.Mounts[idx].Env)
-				cluster.Status.Mounts[idx] = *mount
-			} else {
-				cluster.Status.Mounts = append(cluster.Status.Mounts, *mount)
 			}
 			continue
 		}

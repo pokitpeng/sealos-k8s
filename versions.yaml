@@ -40,7 +40,7 @@ sealos_cli:
   upstream_repo: "https://github.com/labring/sealos"
   upstream_subdir: "lifecycle"
   baseline_version: "v5.2.0"
-  release_version: "v0.1.0-rc.2"   # 本仓库独立标准 SemVer 版本号（v0.x.y / v0.x.y-rc.N），不与官方 labring/sealos v5.x 版本号冲突
+  release_version: "v0.1.0-rc.3"   # 本仓库独立标准 SemVer 版本号（v0.x.y / v0.x.y-rc.N），不与官方 labring/sealos v5.x 版本号冲突
   upstream_commit: "dd56f304b8538356e1dceebd741be502aea69c1a"
   local_path: "cli"
   lvscare_image_repo: "lvscare"
@@ -51,8 +51,10 @@ sealos_cli:
     NUMA 优化基线（best-effort + container + prefer-closest-numa-nodes: "true"，支持 Clusterfile
     显式覆盖及 K8s < v1.28.0 自动兼容剥离），并在 v0.1.0-rc.2 原生支持单集群 amd64 + arm64
     混合架构部署、跨架构远程交付与异构节点扩容（按节点架构探测、按架构 digest 拉取挂载、按架构分发
-    rootfs/guest 去重及离线仓库多架构 Manifest List/OCI Index 自动合并）；发行版采用本仓库独立标准
-    SemVer（v0.x.y / v0.x.y-rc.N），不与官方 labring/sealos v5.x 版本号冲突。
+    rootfs/guest 去重及离线仓库多架构 Manifest List/OCI Index 自动合并）；v0.1.0-rc.3 进一步补齐
+    混部集群多架构 AppImage（如 Calico/Cilium/Helm/OpenEBS）自动多架构拉取、单架构优雅回退、
+    MirrorRegistry 多架构合并同步、异构扩容自动补拉已装 AppImage 及 master0 单次分发/执行去重；
+    发行版采用本仓库独立标准 SemVer（v0.x.y / v0.x.y-rc.N），不与官方 labring/sealos v5.x 版本号冲突。
     使用与分发严格遵守根目录 LICENSE.md（仅限内部业务或个人非商业使用）。
 
 # Kubernetes 首批目标版本（精简仅保留 containerd 2.x + cgroup v2 + 现代版本 v1.34+）

@@ -134,7 +134,44 @@ func (f *defaultRootfs) mountRootfs(cluster *v2.Cluster, ipList []string) error 
 		return err
 	}
 
-	hostArchMap, err := f.resolveHostArchs(execer, ipList)
+	// Verify cluster has at least one rootfs image.
+	fallbackRootfs := cluster.GetRootfsImage()
+	if fallbackRootfs == nil {
+		return errors.New("cannot mount a cluster without rootfs, this is an unexpected bug")
+	}
+	hasRootfsInMounts := false
+	hasHostMountInMounts := false
+	hasAppInMounts := false
+	for i := range f.mounts {
+		if f.mounts[i].IsRootFs() {
+			hasRootfsInMounts = true
+			hasHostMountInMounts = true
+		} else if f.mounts[i].IsPatch() {
+			hasHostMountInMounts = true
+		} else if f.mounts[i].IsApplication() {
+			hasAppInMounts = true
+		}
+	}
+
+	master0 := cluster.GetMaster0IPAndPort()
+	var hostsToResolve []string
+	if hasHostMountInMounts {
+		hostsToResolve = append(hostsToResolve, ipList...)
+	}
+	if hasAppInMounts && master0 != "" {
+		foundMaster0 := false
+		for _, h := range hostsToResolve {
+			if h == master0 {
+				foundMaster0 = true
+				break
+			}
+		}
+		if !foundMaster0 {
+			hostsToResolve = append(hostsToResolve, master0)
+		}
+	}
+
+	hostArchMap, err := f.resolveHostArchs(execer, hostsToResolve)
 	if err != nil {
 		return err
 	}
@@ -157,83 +194,70 @@ func (f *defaultRootfs) mountRootfs(cluster *v2.Cluster, ipList []string) error 
 		return nil
 	}
 
-	// Verify cluster has at least one rootfs image.
-	fallbackRootfs := cluster.GetRootfsImage()
-	if fallbackRootfs == nil {
-		return errors.New("cannot mount a cluster without rootfs, this is an unexpected bug")
-	}
-	hasRootfsInMounts := false
-	for i := range f.mounts {
-		if f.mounts[i].IsRootFs() {
-			hasRootfsInMounts = true
-			break
-		}
-	}
 	localSealctlPath := findLocalSealctl()
 
-	for idx := range ipList {
-		ip := ipList[idx]
-		hostArch := hostArchMap[ip]
-		eg.Go(func() error {
-			var renderingRequired bool
-			var matchedRootfs bool
-			for i := range f.mounts {
-				m := f.mounts[i]
-				if (m.IsRootFs() || m.IsPatch()) && m.MatchesArch(hostArch) {
-					if m.IsRootFs() {
-						matchedRootfs = true
-					}
-					renderingRequired = true
-					// contents in rootfs/patch type images cannot be replicated asynchronously
-					if err := copyFn(m, ip, target); err != nil {
-						return err
+	if hasHostMountInMounts {
+		for idx := range ipList {
+			ip := ipList[idx]
+			hostArch := hostArchMap[ip]
+			eg.Go(func() error {
+				var renderingRequired bool
+				var matchedRootfs bool
+				for i := range f.mounts {
+					m := f.mounts[i]
+					if (m.IsRootFs() || m.IsPatch()) && m.MatchesArch(hostArch) {
+						if m.IsRootFs() {
+							matchedRootfs = true
+						}
+						renderingRequired = true
+						// contents in rootfs/patch type images cannot be replicated asynchronously
+						if err := copyFn(m, ip, target); err != nil {
+							return err
+						}
 					}
 				}
-			}
-			if hasRootfsInMounts && !matchedRootfs {
-				return fmt.Errorf("no rootfs mount matches architecture %q for host %s", hostArch, ip)
-			}
-			if !renderingRequired {
-				return nil
-			}
-			hostRootfs := cluster.GetRootfsImageByArch(hostArch)
-			if hostRootfs == nil {
-				hostRootfs = fallbackRootfs
-			}
-			rootfsEnvs := v2.MergeEnvWithBuiltinKeys(hostRootfs.Env, *hostRootfs)
-			envs := envProcessor.Getenv(ip)
-			envs = maps.Merge(rootfsEnvs, envs)
-			envs[v2.ImageRunModeEnvSysKey] = strings.Join(cluster.GetRolesByIP(ip), ",")
-			if err := syncSealctlToRootfsWithArch(execer, ip, hostArch, localSealctlPath, pathResolver.RootFSSealctlPath()); err != nil {
-				logger.Warn("failed to sync sealctl to %s: %v", ip, err)
-			}
-			renderCommand := getRenderCommand(pathResolver.RootFSSealctlPath(), target)
+				if hasRootfsInMounts && !matchedRootfs {
+					return fmt.Errorf("no rootfs mount matches architecture %q for host %s", hostArch, ip)
+				}
+				if !renderingRequired {
+					return nil
+				}
+				hostRootfs := cluster.GetRootfsImageByArch(hostArch)
+				if hostRootfs == nil {
+					hostRootfs = fallbackRootfs
+				}
+				rootfsEnvs := v2.MergeEnvWithBuiltinKeys(hostRootfs.Env, *hostRootfs)
+				envs := envProcessor.Getenv(ip)
+				envs = maps.Merge(rootfsEnvs, envs)
+				envs[v2.ImageRunModeEnvSysKey] = strings.Join(cluster.GetRolesByIP(ip), ",")
+				if err := syncSealctlToRootfsWithArch(execer, ip, hostArch, localSealctlPath, pathResolver.RootFSSealctlPath()); err != nil {
+					logger.Warn("failed to sync sealctl to %s: %v", ip, err)
+				}
+				renderCommand := getRenderCommand(pathResolver.RootFSSealctlPath(), target)
 
-			return execer.CmdAsync(ip, stringsutil.RenderShellWithEnv(renderCommand, envs))
-		})
-	}
-	if err := eg.Wait(); err != nil {
-		return err
+				return execer.CmdAsync(ip, stringsutil.RenderShellWithEnv(renderCommand, envs))
+			})
+		}
+		if err := eg.Wait(); err != nil {
+			return err
+		}
 	}
 
 	eg, _ = errgroup.WithContext(ctx)
-	master0 := cluster.GetMaster0IPAndPort()
 	master0Arch := hostArchMap[master0]
-	for idx := range f.mounts {
-		mountInfo := f.mounts[idx]
+	selectedApps := v2.SelectAppMountsForArch(f.mounts, master0Arch)
+	for idx := range selectedApps {
+		mountInfo := selectedApps[idx]
 		eg.Go(func() error {
-			if mountInfo.IsApplication() {
-				targetDir := constants.GetAppWorkDir(cluster.Name, mountInfo.Name)
-				if err := copyFn(mountInfo, master0, targetDir); err != nil {
-					return err
-				}
-				if err := syncSealctlToRootfsWithArch(execer, master0, master0Arch, localSealctlPath, pathResolver.RootFSSealctlPath()); err != nil {
-					logger.Warn("failed to sync sealctl to %s: %v", master0, err)
-				}
-				renderCommand := getRenderCommand(pathResolver.RootFSSealctlPath(), targetDir)
-				return execer.CmdAsync(master0, stringsutil.RenderShellWithEnv(renderCommand, mountInfo.Env))
+			targetDir := constants.GetAppWorkDir(cluster.Name, mountInfo.Name)
+			if err := copyFn(mountInfo, master0, targetDir); err != nil {
+				return err
 			}
-			return nil
+			if err := syncSealctlToRootfsWithArch(execer, master0, master0Arch, localSealctlPath, pathResolver.RootFSSealctlPath()); err != nil {
+				logger.Warn("failed to sync sealctl to %s: %v", master0, err)
+			}
+			renderCommand := getRenderCommand(pathResolver.RootFSSealctlPath(), targetDir)
+			return execer.CmdAsync(master0, stringsutil.RenderShellWithEnv(renderCommand, mountInfo.Env))
 		})
 	}
 	return eg.Wait()

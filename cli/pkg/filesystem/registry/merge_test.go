@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -540,4 +541,128 @@ func TestSyncMergeModeFailsClosedOnSSHFallback(t *testing.T) {
 			t.Fatalf("expected 0 SSH copy calls in fail-closed merge mode, got %d", ex.copyCalls.Load())
 		}
 	})
+}
+
+func TestNewWithMergeUpgradesSingleArchMaster0CalicoToMultiArchManifestList(t *testing.T) {
+	ctx := context.Background()
+
+	// Step 1: Pre-populate master0 registry with single-arch amd64 calico/node & calico/cni
+	// (simulating the exact pre-existing state before re-running multi-arch AppImage install).
+	masterDir := t.TempDir()
+	masterAddr, closeMaster, err := startLocalRegistry(ctx, masterDir)
+	if err != nil {
+		t.Fatalf("startLocalRegistry(masterDir) failed: %v", err)
+	}
+	defer closeMaster()
+
+	_, masterPort, err := net.SplitHostPort(masterAddr)
+	if err != nil {
+		t.Fatalf("SplitHostPort(%s) failed: %v", masterAddr, err)
+	}
+
+	calicoNodeAMD, calicoNodeAMDDigest := buildPlatformTestImage(t, "amd64", types.DockerManifestSchema2)
+	calicoCNIAMD, calicoCNIAMDDigest := buildPlatformTestImage(t, "amd64", types.DockerManifestSchema2)
+	pushTestImageToRegistry(t, masterAddr, "calico/node", "v3.27.4", calicoNodeAMD)
+	pushTestImageToRegistry(t, masterAddr, "calico/cni", "v3.27.4", calicoCNIAMD)
+
+	// Step 2: Prepare local dual-arch AppImage mounts (amd64 + arm64 registry/ dirs).
+	amdMountPoint := t.TempDir()
+	amdRegDir := filepath.Join(amdMountPoint, constants.RegistryDirName)
+	if err := os.MkdirAll(amdRegDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	amdSrcAddr, closeAMDSrc, err := startLocalRegistry(ctx, amdRegDir)
+	if err != nil {
+		t.Fatalf("startLocalRegistry(amdRegDir) failed: %v", err)
+	}
+	pushTestImageToRegistry(t, amdSrcAddr, "calico/node", "v3.27.4", calicoNodeAMD)
+	pushTestImageToRegistry(t, amdSrcAddr, "calico/cni", "v3.27.4", calicoCNIAMD)
+	closeAMDSrc()
+
+	armMountPoint := t.TempDir()
+	armRegDir := filepath.Join(armMountPoint, constants.RegistryDirName)
+	if err := os.MkdirAll(armRegDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	armSrcAddr, closeARMSrc, err := startLocalRegistry(ctx, armRegDir)
+	if err != nil {
+		t.Fatalf("startLocalRegistry(armRegDir) failed: %v", err)
+	}
+	calicoNodeARM, calicoNodeARMDigest := buildPlatformTestImage(t, "arm64", types.DockerManifestSchema2)
+	calicoCNIARM, calicoCNIARMDigest := buildPlatformTestImage(t, "arm64", types.DockerManifestSchema2)
+	pushTestImageToRegistry(t, armSrcAddr, "calico/node", "v3.27.4", calicoNodeARM)
+	pushTestImageToRegistry(t, armSrcAddr, "calico/cni", "v3.27.4", calicoCNIARM)
+	closeARMSrc()
+
+	mounts := []v2.MountImage{
+		{
+			Name:       "calico-amd64",
+			Type:       v2.AppImage,
+			ImageName:  "uhub.service.ucloud.cn/umirror/calico:v3.27.4",
+			Arch:       "amd64",
+			MountPoint: amdMountPoint,
+		},
+		{
+			Name:       "calico-arm64",
+			Type:       v2.AppImage,
+			ImageName:  "uhub.service.ucloud.cn/umirror/calico:v3.27.4",
+			Arch:       "arm64",
+			MountPoint: armMountPoint,
+		},
+	}
+
+	// Step 3: Run NewWithMerge(...).Sync(...) targeting the live master0 HTTP registry.
+	syncer := NewWithMerge(testPathResolver{}, &mockSyncExecer{}, mounts)
+	syncer.(*impl).temporaryPort = masterPort
+	if err := syncer.Sync(ctx, "127.0.0.1:22"); err != nil {
+		t.Fatalf("NewWithMerge.Sync failed: %v", err)
+	}
+
+	// Step 4: Verify calico/node:v3.27.4 and calico/cni:v3.27.4 on master0 are now
+	// standard Docker Manifest Lists containing BOTH linux/amd64 and linux/arm64.
+	for _, tc := range []struct {
+		repo      string
+		amdDigest v1.Hash
+		armDigest v1.Hash
+	}{
+		{"calico/node", calicoNodeAMDDigest, calicoNodeARMDigest},
+		{"calico/cni", calicoCNIAMDDigest, calicoCNIARMDigest},
+	} {
+		ref, err := name.NewTag(fmt.Sprintf("%s/%s:v3.27.4", masterAddr, tc.repo), name.Insecure)
+		if err != nil {
+			t.Fatal(err)
+		}
+		idx, err := remote.Index(ref)
+		if err != nil {
+			t.Fatalf("remote.Index(%s) failed: %v", tc.repo, err)
+		}
+		mt, err := idx.MediaType()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if mt != types.DockerManifestList {
+			t.Fatalf("%s expected DockerManifestList, got %s", tc.repo, mt)
+		}
+		im, err := idx.IndexManifest()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(im.Manifests) != 2 {
+			t.Fatalf("%s expected 2 platform manifests, got %d", tc.repo, len(im.Manifests))
+		}
+		gotAMD, err := remote.Image(ref, remote.WithPlatform(v1.Platform{OS: "linux", Architecture: "amd64"}))
+		if err != nil {
+			t.Fatalf("remote.Image(%s, amd64) failed: %v", tc.repo, err)
+		}
+		if d, _ := gotAMD.Digest(); d != tc.amdDigest {
+			t.Fatalf("%s amd64 digest = %s, want %s", tc.repo, d, tc.amdDigest)
+		}
+		gotARM, err := remote.Image(ref, remote.WithPlatform(v1.Platform{OS: "linux", Architecture: "arm64"}))
+		if err != nil {
+			t.Fatalf("remote.Image(%s, arm64) failed: %v", tc.repo, err)
+		}
+		if d, _ := gotARM.Digest(); d != tc.armDigest {
+			t.Fatalf("%s arm64 digest = %s, want %s", tc.repo, d, tc.armDigest)
+		}
+	}
 }

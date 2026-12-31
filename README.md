@@ -58,21 +58,21 @@
 | `v1.35` | `v1.35.12` | `v1.35.0` | `containerd v2.4.4` + `runc v1.6.1` + `registry v2.8.3`（`cgroup v2`） | `linux/amd64`, `linux/arm64` |
 | `v1.36` | `v1.36.8` | `v1.36.0` | `containerd v2.4.4` + `runc v1.6.1` + `registry v2.8.3`（`cgroup v2`） | `linux/amd64`, `linux/arm64` |
 
-- **Sealos CLI（`cli/`）**：基于 `labring/sealos@v5.2.0` 上游基线，采用本仓库独立标准 SemVer（当前预发布 **`v0.1.0-rc.2`** -> 后续正式版 `v0.1.0`；包内 4 个二进制仍保留 `sealos`、`sealctl`、`image-cri-shim`、`lvscare` 原名以兼容现有脚本）。
+- **Sealos CLI（`cli/`）**：基于 `labring/sealos@v5.2.0` 上游基线，采用本仓库独立标准 SemVer（当前预发布 **`v0.1.0-rc.3`** -> 后续正式版 `v0.1.0`；包内 4 个二进制仍保留 `sealos`、`sealctl`、`image-cri-shim`、`lvscare` 原名以兼容现有脚本）。
 - **控制面与 `pause` 镜像**：构建 rootfs 时自动通过对应版本 `kubeadm config images list --kubernetes-version=vX.Y.Z` 解析生成 `images/shim/DefaultImageList` 与 `sandboxImage`。
 
 ---
 
 ## 下载与安装 CLI
 
-> **CLI 版本号与压缩包命名规范**：本仓库采用**独立标准 SemVer**（如预发布 `v0.1.0-rc.2` -> 正式版 `v0.1.0`，上游基线为 [`labring/sealos@v5.2.0`](https://github.com/labring/sealos)），不与官方 `labring/sealos` `v5.x` 版本号冲突。Release 压缩包统一命名为 `sealos-k8s_<ver>_linux_<arch>.tar.gz` 与 `sealos-k8s_<ver>_checksums.txt`，包内 4 个二进制仍保留 `sealos`、`sealctl`、`image-cri-shim`、`lvscare` 原名以兼容现有脚本；该 CLI 已补齐 `containerd 2.x`（`version = 3`）`cgroup driver` 解析适配、默认内置 kubelet NUMA TopologyManager 推荐基线，并原生支持单集群 `amd64 + arm64` 混合架构部署与异构扩容，**可直接配合本仓库已发布的 `v1.34.13` / `v1.35.12` / `v1.36.8`（以及 `v1.36.8-v5.2.0` 等）集群镜像使用**。
+> **CLI 版本号与压缩包命名规范**：本仓库采用**独立标准 SemVer**（如预发布 `v0.1.0-rc.3` -> 正式版 `v0.1.0`，上游基线为 [`labring/sealos@v5.2.0`](https://github.com/labring/sealos)），不与官方 `labring/sealos` `v5.x` 版本号冲突。Release 压缩包统一命名为 `sealos-k8s_<ver>_linux_<arch>.tar.gz` 与 `sealos-k8s_<ver>_checksums.txt`，包内 4 个二进制仍保留 `sealos`、`sealctl`、`image-cri-shim`、`lvscare` 原名以兼容现有脚本；该 CLI 已补齐 `containerd 2.x`（`version = 3`）`cgroup driver` 解析适配、默认内置 kubelet NUMA TopologyManager 推荐基线，并原生支持单集群 `amd64 + arm64` 混合架构部署、多架构 `AppImage` 自动合并同步与异构扩容，**可直接配合本仓库已发布的 `v1.34.13` / `v1.35.12` / `v1.36.8`（以及 `v1.36.8-v5.2.0` 等）集群镜像使用**。
 
 无需登录 GitHub，可直接从 [GitHub Releases](https://github.com/pokitpeng/sealos-k8s/releases) 下载 `linux/amd64` 或 `linux/arm64` 预编译压缩包（内含 `sealos`、`sealctl`、`image-cri-shim`、`lvscare` 四个可执行文件）：
 
 ### Linux `amd64`
 
 ```bash
-CLI_VER="v0.1.0-rc.2"
+CLI_VER="v0.1.0-rc.3"
 ARCH="amd64"
 curl -fsSLO "https://github.com/pokitpeng/sealos-k8s/releases/download/${CLI_VER}/sealos-k8s_${CLI_VER}_linux_${ARCH}.tar.gz"
 curl -fsSLO "https://github.com/pokitpeng/sealos-k8s/releases/download/${CLI_VER}/sealos-k8s_${CLI_VER}_checksums.txt"
@@ -88,7 +88,7 @@ sealos version
 ### Linux `arm64`
 
 ```bash
-CLI_VER="v0.1.0-rc.2"
+CLI_VER="v0.1.0-rc.3"
 ARCH="arm64"
 curl -fsSLO "https://github.com/pokitpeng/sealos-k8s/releases/download/${CLI_VER}/sealos-k8s_${CLI_VER}_linux_${ARCH}.tar.gz"
 curl -fsSLO "https://github.com/pokitpeng/sealos-k8s/releases/download/${CLI_VER}/sealos-k8s_${CLI_VER}_checksums.txt"
@@ -139,12 +139,12 @@ ghcr.io/pokitpeng/sealos-k8s
 
 ### 多架构集群镜像标签
 
-- `ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.36.8`（以及 `v1.36.8-v5.2.0`、`v1.36.8-v0.1.0-rc.2`）
-- `ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.35.12`（以及 `v1.35.12-v5.2.0`、`v1.35.12-v0.1.0-rc.2`）
-- `ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.34.13`（以及 `v1.34.13-v5.2.0`、`v1.34.13-v0.1.0-rc.2`）
-- `ghcr.io/pokitpeng/sealos-k8s/lvscare:v0.1.0-rc.2`（仅标准 3 段正式版如 `v0.1.0` 同步更新 `lvscare:latest`，预发布版如 `v0.1.0-rc.2` 不覆盖 `latest`）
+- `ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.36.8`（以及 `v1.36.8-v5.2.0`、`v1.36.8-v0.1.0-rc.3`）
+- `ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.35.12`（以及 `v1.35.12-v5.2.0`、`v1.35.12-v0.1.0-rc.3`）
+- `ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.34.13`（以及 `v1.34.13-v5.2.0`、`v1.34.13-v0.1.0-rc.3`）
+- `ghcr.io/pokitpeng/sealos-k8s/lvscare:v0.1.0-rc.3`（仅标准 3 段正式版如 `v0.1.0` 同步更新 `lvscare:latest`，预发布版如 `v0.1.0-rc.3` 不覆盖 `latest`）
 
-> 生产集群建议锁定带 CLI 版本后缀的不可变 Kubernetes 镜像 tag（如 `ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.36.8-v5.2.0` 或 `v1.36.8-v0.1.0-rc.2`），避免浮动标签受后续发布影响；已发布的 `v1.34.13` / `v1.35.12` / `v1.36.8`（以及 `v1.36.8-v5.2.0` 等）集群镜像均可直接配合 `v0.1.0-rc.2` CLI 使用。
+> 生产集群建议锁定带 CLI 版本后缀的不可变 Kubernetes 镜像 tag（如 `ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.36.8-v5.2.0` 或 `v1.36.8-v0.1.0-rc.3`），避免浮动标签受后续发布影响；已发布的 `v1.34.13` / `v1.35.12` / `v1.36.8`（以及 `v1.36.8-v5.2.0` 等）集群镜像均可直接配合 `v0.1.0-rc.3` CLI 使用。
 
 ### 使用示例（离线/在线部署集群）
 
@@ -168,7 +168,9 @@ sealos run ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.36.8 --single
 
 - **自动架构探测与按 Digest 拉取**：并行探测目标节点 `uname -m`，自动解析多架构 OCI Index / Docker Manifest List 中各平台的不可变 digest（`<repo>@sha256:...`）分别拉取挂载，避免同名 Tag 在本地 `containers/storage` 互相覆盖。
 - **按架构精准分发与去重**：每个节点仅接收与其 CPU 架构匹配的 `rootfs`/`patch`（且严禁将运维机异构 `sealctl` 覆盖到目标节点），`Guest.Apply` 按节点架构去重执行。
-- **离线仓库多架构 Manifest 自动合并**：同步至内建 `sealos.hub:5000` 时，自动将 `pause`、`kube-proxy`、`coredns`、`lvscare` 等同名镜像合并为标准多架构 Manifest List / OCI Image Index（扩容追加新架构时自动保留并合并 `master0` 现有架构标签），各节点 `containerd 2.x` 按本机平台透明拉取；单架构集群仍走零额外开销原路径。
+- **多架构 `AppImage` 自动拉取、合并与单次执行去重（`v0.1.0-rc.3` 新增）**：在混部集群创建或追加安装多架构 `AppImage`（如 `calico`、`cilium`、`helm`、`openebs` 等）时，CLI 自动按集群全部架构解析 digest 分别拉取挂载，并通过 `MirrorRegistry` 合并推送为 `sealos.hub:5000` 中的标准多架构 Manifest List / OCI Image Index（若某 `AppImage` 仅为单架构镜像，则输出 `Warn` 并优雅跳过缺失架构而不阻断部署）；向 `master0` 拷贝与执行 `CMD`/`ENTRYPOINT` 时自动按 `master0` 架构去重，仅拷贝匹配架构并仅执行一次。
+- **异构扩容自动补齐已装 `AppImage`**：先在单架构集群安装 `calico` 等 `AppImage` 后，再通过 `sealos add --nodes <异构节点>` 扩容新架构节点时，CLI 会自动为已装多架构 `AppImage` 补拉新架构挂载、与 `master0` 现有单架构离线镜像合并升级为多架构 Manifest List 并持久化至 `Clusterfile`（单架构 `AppImage` 优雅跳过）。
+- **离线仓库多架构 Manifest 自动合并**：同步至内建 `sealos.hub:5000` 时，自动将 `pause`、`kube-proxy`、`coredns`、`lvscare` 以及多架构 `AppImage` 内置容器镜像合并为标准多架构 Manifest List / OCI Image Index（扩容追加新架构或覆盖重装应用时自动保留并合并 `master0` 现有架构标签），各节点 `containerd 2.x` 按本机平台透明拉取；单架构集群仍走零额外开销原路径。
 
 ```bash
 # 1. 一步部署 amd64 + arm64 混合架构集群（例如 master0 为 amd64，node1 为 amd64，node2 为 arm64）
@@ -177,10 +179,13 @@ sealos run ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.36.8 \
   --nodes 192.168.0.5,192.168.0.6 \
   -p <ssh-password>
 
-# 2. 已有全 amd64 集群在线异构扩容 arm64 工作节点（或反向扩容 amd64 节点）
+# 2. 在混部集群上安装多架构 AppImage（如 Calico / Cilium，自动拉取双架构并合并推送至 sealos.hub:5000，master0 仅执行一次安装）
+sealos run labring/calico:v3.27.4
+
+# 3. 已有全 amd64 集群（含已装 Calico）在线异构扩容 arm64 工作节点（自动补拉 arm64 rootfs 与 Calico 并合并离线镜像）
 sealos add --nodes 192.168.0.7
 
-# 3. 缩容或重置混部集群（自动清理全部架构挂载）
+# 4. 缩容或重置混部集群（自动清理全部架构挂载）
 sealos delete --nodes 192.168.0.7
 sealos reset
 ```

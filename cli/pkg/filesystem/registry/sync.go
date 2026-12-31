@@ -53,10 +53,18 @@ const (
 )
 
 type impl struct {
-	pathResolver constants.PathResolver
-	execer       exec.Interface
-	mounts       []v2.MountImage
-	forceMerge   bool
+	pathResolver  constants.PathResolver
+	execer        exec.Interface
+	mounts        []v2.MountImage
+	forceMerge    bool
+	temporaryPort string
+}
+
+func (s *impl) tempPort() string {
+	if s.temporaryPort != "" {
+		return s.temporaryPort
+	}
+	return defaultTemporaryPort
 }
 
 func collectRegistryDirs(mounts []v2.MountImage) ([]string, bool) {
@@ -134,10 +142,11 @@ func (s *impl) Sync(ctx context.Context, hosts ...string) error {
 		}
 	}()
 
+	tempPort := s.tempPort()
 	// run `sealctl registry serve` to start a temporary registry
 	for i := range hosts {
-		ep := sync.ParseRegistryAddress(trimPortStr(hosts[i]), defaultTemporaryPort)
-		if err := checkRemoteTemporaryRegistry(ctx, hosts[i], defaultTemporaryPort); err == nil {
+		ep := sync.ParseRegistryAddress(trimPortStr(hosts[i]), tempPort)
+		if err := checkRemoteTemporaryRegistry(ctx, hosts[i], tempPort); err == nil {
 			logger.Debug("remote temporary registry %s is already alive, reuse it", ep)
 			syncOptionChan <- &syncOption{target: ep, typ: httpMode}
 			continue
@@ -147,7 +156,7 @@ func (s *impl) Sync(ctx context.Context, hosts ...string) error {
 			logger.Debug("failed to cleanup stale remote temporary registry on host %s: %v", hosts[i], err)
 		}
 
-		registryServeCommand, ok := s.getRegistryServeCommand(hosts[i], defaultTemporaryPort)
+		registryServeCommand, ok := s.getRegistryServeCommand(hosts[i], tempPort)
 		if !ok {
 			probeErr := fmt.Errorf("remote temporary registry (`sealctl registry serve filesystem`) is unavailable on host %s", hosts[i])
 			if useMerge {
@@ -167,7 +176,7 @@ func (s *impl) Sync(ctx context.Context, hosts ...string) error {
 			if err := s.execer.CmdAsyncWithContext(ctx, host, registryServeCommand); err != nil {
 				// ignore expected signal killed error when context cancel
 				if !strings.Contains(err.Error(), "signal: killed") && !strings.Contains(err.Error(), "context canceled") {
-					if waitRemoteTemporaryRegistry(ctx, host, defaultTemporaryPort) == nil {
+					if waitRemoteTemporaryRegistry(ctx, host, tempPort) == nil {
 						logger.Debug("remote temporary registry on host %s is already alive, ignore serve command error: %v", host, err)
 						return
 					}
@@ -176,7 +185,7 @@ func (s *impl) Sync(ctx context.Context, hosts ...string) error {
 			}
 		}(cmdCtx, hosts[i], registryServeCommand)
 		go func(target, ep string) {
-			if err := waitRemoteTemporaryRegistry(ctx, target, defaultTemporaryPort); err != nil {
+			if err := waitRemoteTemporaryRegistry(ctx, target, tempPort); err != nil {
 				connectErr := fmt.Errorf("cannot connect to remote temporary registry %s: %w", ep, err)
 				if useMerge {
 					logger.Warn("%v; refusing SSH fallback in merge mode", connectErr)
@@ -204,9 +213,9 @@ func (s *impl) Sync(ctx context.Context, hosts ...string) error {
 					return syncMergedViaHTTP(egCtx, targetOpt.target, mergedDir)
 				case sshMode:
 					if targetOpt.err != nil {
-						return fmt.Errorf("cannot merge multi-arch registry images onto host %s: remote temporary HTTP registry port %s must be reachable and `sealctl registry serve filesystem` must be available (refusing SSH copy to avoid overwriting existing architecture manifests): %w", targetOpt.target, defaultTemporaryPort, targetOpt.err)
+						return fmt.Errorf("cannot merge multi-arch registry images onto host %s: remote temporary HTTP registry port %s must be reachable and `sealctl registry serve filesystem` must be available (refusing SSH copy to avoid overwriting existing architecture manifests): %w", targetOpt.target, tempPort, targetOpt.err)
 					}
-					return fmt.Errorf("cannot merge multi-arch registry images onto host %s: remote temporary HTTP registry port %s must be reachable and `sealctl registry serve filesystem` must be available (refusing SSH copy to avoid overwriting existing architecture manifests)", targetOpt.target, defaultTemporaryPort)
+					return fmt.Errorf("cannot merge multi-arch registry images onto host %s: remote temporary HTTP registry port %s must be reachable and `sealctl registry serve filesystem` must be available (refusing SSH copy to avoid overwriting existing architecture manifests)", targetOpt.target, tempPort)
 				default:
 					return nil
 				}

@@ -37,6 +37,7 @@ import (
 	fileutil "github.com/labring/sealos/pkg/utils/file"
 	"github.com/labring/sealos/pkg/utils/logger"
 	"github.com/labring/sealos/pkg/utils/maps"
+	"github.com/labring/sealos/pkg/utils/rand"
 	"github.com/labring/sealos/pkg/utils/yaml"
 )
 
@@ -54,6 +55,7 @@ type ScaleProcessor struct {
 	Guest              guest.Interface
 	hostArchs          map[string]string
 	needMirrorRegistry bool
+	newAppMounts       []v2.MountImage
 	detectHostsArchFn  func(cluster *v2.Cluster, hosts []string) (map[string]string, []string, error)
 	mirrorRegistryFn   func(cluster *v2.Cluster, mounts []v2.MountImage) error
 }
@@ -317,6 +319,7 @@ func (c *ScaleProcessor) prepareScaleUpMounts(cluster *v2.Cluster) error {
 		}
 	}
 	introducedNewArch := false
+	var newArchs []string
 	targetArchSet := make(map[string]struct{}, len(existingArchs)+len(joinArchSet))
 	for _, a := range existingArchs {
 		targetArchSet[a] = struct{}{}
@@ -324,9 +327,11 @@ func (c *ScaleProcessor) prepareScaleUpMounts(cluster *v2.Cluster) error {
 	for a := range joinArchSet {
 		if !slices.Contains(existingArchs, a) {
 			introducedNewArch = true
+			newArchs = append(newArchs, a)
 		}
 		targetArchSet[a] = struct{}{}
 	}
+	sort.Strings(newArchs)
 	targetArchs := make([]string, 0, len(targetArchSet))
 	for a := range targetArchSet {
 		targetArchs = append(targetArchs, a)
@@ -345,8 +350,90 @@ func (c *ScaleProcessor) prepareScaleUpMounts(cluster *v2.Cluster) error {
 			}
 		}
 	}
+	c.newAppMounts = nil
+	if introducedNewArch {
+		if err = c.backfillAppImagesForNewArchs(cluster, existingArchs, newArchs); err != nil {
+			return err
+		}
+	}
 	allMountedArchs, _ := existingMountArchs(cluster.Status.Mounts)
 	c.needMirrorRegistry = introducedNewArch || len(allMountedArchs) > 1
+	return nil
+}
+
+func (c *ScaleProcessor) backfillAppImagesForNewArchs(cluster *v2.Cluster, existingArchs, newArchs []string) error {
+	var appImages []string
+	seenApps := make(map[string]struct{})
+	existingAppEnv := make(map[string]map[string]string)
+	for i := range cluster.Status.Mounts {
+		m := &cluster.Status.Mounts[i]
+		if !m.IsApplication() || m.ImageName == "" {
+			continue
+		}
+		// Normalize legacy empty-arch AppImage mounts to the existing cluster arch
+		// before adding new architectures so they stay unambiguous.
+		if m.Arch == "" && len(existingArchs) == 1 {
+			m.Arch = existingArchs[0]
+		}
+		if _, exists := seenApps[m.ImageName]; !exists {
+			seenApps[m.ImageName] = struct{}{}
+			appImages = append(appImages, m.ImageName)
+			if len(m.Env) > 0 {
+				existingAppEnv[m.ImageName] = m.Env
+			}
+		}
+	}
+	if len(appImages) == 0 || len(newArchs) == 0 {
+		return nil
+	}
+
+	resolver, ok := c.Buildah.(buildah.PlatformImageResolver)
+	if !ok {
+		logger.Warn("buildah client does not support multi-platform resolution; skipping AppImage arch backfill during scale-up")
+		return nil
+	}
+
+	specEnv := maps.FromSlice(cluster.Spec.Env)
+	for _, img := range appImages {
+		for _, arch := range newArchs {
+			if findExplicitArchMountIndex(cluster.Status.Mounts, img, arch) >= 0 {
+				continue
+			}
+			pf := ociv1.Platform{OS: "linux", Architecture: arch}
+			pullRef, resErr := resolver.ResolveImageForPlatform(img, pf)
+			if resErr != nil {
+				logger.Warn("app image %s does not provide platform linux/%s (%v); skipping extra arch mirror during scale-up", img, arch, resErr)
+				continue
+			}
+			platformOpt := buildah.WithPlatformOption(pf)
+			if err := c.Buildah.Pull(
+				[]string{pullRef},
+				buildah.WithPullPolicyOption(buildah.PullIfMissing.String()),
+				platformOpt,
+			); err != nil {
+				return fmt.Errorf("failed to pull app image %s for linux/%s during scale-up: %w", img, arch, err)
+			}
+			ctrName := rand.Generator(8)
+			bderInfo, err := c.Buildah.Create(ctrName, pullRef, platformOpt)
+			if err != nil {
+				return fmt.Errorf("failed to create container for app image %s (linux/%s) during scale-up: %w", img, arch, err)
+			}
+			mount := &v2.MountImage{
+				Name:       bderInfo.Container,
+				ImageName:  img,
+				MountPoint: bderInfo.MountPoint,
+				Arch:       arch,
+			}
+			if err = ociToImageMountFromRef(c.Buildah, mount, pullRef); err != nil {
+				return err
+			}
+			if len(existingAppEnv[img]) > 0 || len(specEnv) > 0 {
+				mount.Env = maps.Merge(mount.Env, existingAppEnv[img], specEnv)
+			}
+			cluster.Status.Mounts = upsertMountByImageAndArch(cluster.Status.Mounts, *mount)
+			c.newAppMounts = append(c.newAppMounts, *mount)
+		}
+	}
 	return nil
 }
 
@@ -425,6 +512,9 @@ func (c *ScaleProcessor) MirrorRegistry(cluster *v2.Cluster) error {
 		return nil
 	}
 	mounts := c.skipAppMounts(cluster.Status.Mounts)
+	if len(c.newAppMounts) > 0 {
+		mounts = append(mounts, c.newAppMounts...)
+	}
 	if len(mounts) == 0 {
 		return nil
 	}
@@ -443,7 +533,7 @@ func sortAndFilterNoneApplicationMounts(cluster *v2.Cluster) ([]v2.MountImage, e
 				continue
 			}
 			matched = true
-			if m.Type != v2.AppImage {
+			if !m.IsApplication() {
 				ret = append(ret, m)
 			}
 		}

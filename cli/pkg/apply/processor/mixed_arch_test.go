@@ -136,6 +136,7 @@ type multiArchMockBuildah struct {
 	pulledArchs     []string
 	createdRefs     []string
 	createdArchs    []string
+	deletedNames    []string
 }
 
 func extractArchFromOpts(opts []buildah.FlagSetter) string {
@@ -176,7 +177,7 @@ func (m *multiArchMockBuildah) InspectImage(name string, _ ...string) (*buildah.
 	if strings.Contains(name, "patch") {
 		labels[v2.ImageTypeKeys[0]] = string(v2.PatchImage)
 	}
-	if strings.Contains(name, "calico") {
+	if strings.Contains(name, "calico") || strings.Contains(name, "openebs") || strings.Contains(name, "helm") || strings.Contains(name, "single-app") {
 		labels[v2.ImageTypeKeys[0]] = string(v2.AppImage)
 	}
 	return &buildah.InspectOutput{
@@ -208,6 +209,11 @@ func (m *multiArchMockBuildah) Create(name, image string, opts ...buildah.FlagSe
 		Container:  name,
 		MountPoint: mp,
 	}, nil
+}
+
+func (m *multiArchMockBuildah) Delete(name string) error {
+	m.deletedNames = append(m.deletedNames, name)
+	return nil
 }
 
 func TestMountClusterImagesMultiArchByDigest(t *testing.T) {
@@ -626,5 +632,429 @@ func TestInstallProcessorMixedArchGuard(t *testing.T) {
 				t.Fatalf("expected original 2 rootfs mounts untouched, got %+v", cluster.Status.Mounts)
 			}
 		})
+	}
+}
+
+func TestMountClusterImagesMultiArchAppImagesAndSingleArchFallback(t *testing.T) {
+	k8sImg := "ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.36.8"
+	calicoImg := "uhub.service.ucloud.cn/umirror/calico:v3.27.4"
+	openebsImg := "example.com/openebs:v4.0"
+
+	k8sAMD := "ghcr.io/pokitpeng/sealos-k8s/kubernetes@sha256:aaaa0000amd64"
+	k8sARM := "ghcr.io/pokitpeng/sealos-k8s/kubernetes@sha256:bbbb0000arm64"
+	calicoAMD := "uhub.service.ucloud.cn/umirror/calico@sha256:11110000amd64"
+	calicoARM := "uhub.service.ucloud.cn/umirror/calico@sha256:22220000arm64"
+	openebsAMD := "example.com/openebs@sha256:33330000amd64"
+
+	mock := &multiArchMockBuildah{
+		digestByImgArch: map[string]string{
+			k8sImg + "|amd64":     k8sAMD,
+			k8sImg + "|arm64":     k8sARM,
+			calicoImg + "|amd64":  calicoAMD,
+			calicoImg + "|arm64":  calicoARM,
+			openebsImg + "|amd64": openebsAMD, // single-arch app: arm64 missing
+		},
+	}
+
+	cluster := &v2.Cluster{
+		Spec: v2.ClusterSpec{
+			Image: v2.ImageList{k8sImg, calicoImg, openebsImg},
+		},
+	}
+
+	if err := MountClusterImages(mock, cluster, false, "amd64", "arm64"); err != nil {
+		t.Fatalf("MountClusterImages failed: %v", err)
+	}
+
+	// Expected mounts: k8s(amd64), k8s(arm64), calico(amd64), calico(arm64), openebs(amd64).
+	if len(cluster.Status.Mounts) != 5 {
+		t.Fatalf("expected 5 mounts, got %d: %+v", len(cluster.Status.Mounts), cluster.Status.Mounts)
+	}
+	calicoMounts := findMountsByImageName(cluster.Status.Mounts, calicoImg)
+	if len(calicoMounts) != 2 {
+		t.Fatalf("expected 2 calico arch mounts, got %+v", calicoMounts)
+	}
+	if calicoMounts[0].Arch != "amd64" || calicoMounts[1].Arch != "arm64" {
+		t.Fatalf("expected calico amd64 + arm64 mounts, got %+v", calicoMounts)
+	}
+	if calicoMounts[0].Name == calicoMounts[1].Name {
+		t.Fatalf("multi-arch calico mounts must have distinct container names")
+	}
+
+	openebsMounts := findMountsByImageName(cluster.Status.Mounts, openebsImg)
+	if len(openebsMounts) != 1 || openebsMounts[0].Arch != "amd64" {
+		t.Fatalf("expected single-arch openebs to degrade gracefully with 1 amd64 mount, got %+v", openebsMounts)
+	}
+
+	// Re-running MountClusterImages reuses container names per (ImageName, Arch).
+	prevAMDName := calicoMounts[0].Name
+	prevARMName := calicoMounts[1].Name
+	if err := MountClusterImages(mock, cluster, false, "amd64", "arm64"); err != nil {
+		t.Fatalf("second MountClusterImages failed: %v", err)
+	}
+	calicoMountsAfter := findMountsByImageName(cluster.Status.Mounts, calicoImg)
+	if len(calicoMountsAfter) != 2 || calicoMountsAfter[0].Name != prevAMDName || calicoMountsAfter[1].Name != prevARMName {
+		t.Fatalf("expected container names reused per (ImageName, Arch), before=(%s,%s) after=%+v", prevAMDName, prevARMName, calicoMountsAfter)
+	}
+}
+
+type stubUpgradeRuntime struct {
+	pkgRuntime.Interface
+	upgradeCalls []string
+}
+
+func (s *stubUpgradeRuntime) Upgrade(version string) error {
+	s.upgradeCalls = append(s.upgradeCalls, version)
+	return nil
+}
+
+type recordingGuest struct {
+	applyCalls int
+	lastMounts []v2.MountImage
+}
+
+func (r *recordingGuest) Apply(_ *v2.Cluster, mounts []v2.MountImage, _ []string) error {
+	r.applyCalls++
+	r.lastMounts = append([]v2.MountImage(nil), mounts...)
+	return nil
+}
+
+func (r *recordingGuest) Delete(_ *v2.Cluster) error {
+	return nil
+}
+
+func TestInstallProcessorMultiArchAppImageAndOverride(t *testing.T) {
+	k8sImg := "ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.36.8"
+	calicoImg := "uhub.service.ucloud.cn/umirror/calico:v3.27.4"
+	calicoAMD := "uhub.service.ucloud.cn/umirror/calico@sha256:11110000amd64"
+	calicoARM := "uhub.service.ucloud.cn/umirror/calico@sha256:22220000arm64"
+
+	newMixedCluster := func() *v2.Cluster {
+		c := &v2.Cluster{
+			Spec: v2.ClusterSpec{
+				Image: v2.ImageList{k8sImg},
+				Hosts: []v2.Host{
+					{IPS: []string{"10.0.0.1:22"}, Roles: []string{v2.MASTER}},
+					{IPS: []string{"10.0.0.2:22"}, Roles: []string{v2.NODE}},
+				},
+			},
+			Status: v2.ClusterStatus{
+				Mounts: []v2.MountImage{
+					{
+						Name:       "rootfs-amd64",
+						Type:       v2.RootfsImage,
+						ImageName:  k8sImg,
+						Arch:       "amd64",
+						MountPoint: "/mnt/amd64",
+						Labels:     map[string]string{v2.ImageKubeVersionKey: "v1.36.8"},
+					},
+					{
+						Name:       "rootfs-arm64",
+						Type:       v2.RootfsImage,
+						ImageName:  k8sImg,
+						Arch:       "arm64",
+						MountPoint: "/mnt/arm64",
+						Labels:     map[string]string{v2.ImageKubeVersionKey: "v1.36.8"},
+					},
+				},
+			},
+		}
+		c.Name = "mixed-app-install"
+		return c
+	}
+
+	t.Run("fresh_multi_arch_app_install_and_merge_mirror", func(t *testing.T) {
+		cluster := newMixedCluster()
+		mock := &multiArchMockBuildah{
+			digestByImgArch: map[string]string{
+				calicoImg + "|amd64": calicoAMD,
+				calicoImg + "|arm64": calicoARM,
+			},
+		}
+		var mirrored []v2.MountImage
+		var mergeUsed bool
+		guestStub := &recordingGuest{}
+		ip := &InstallProcessor{
+			maintenanceContext: context.Background(),
+			ClusterFile:        &stubClusterFile{cluster: cluster},
+			Buildah:            mock,
+			Guest:              guestStub,
+			NewImages:          []string{calicoImg},
+			ExtraEnvs:          map[string]string{"CALICO_MTU": "1440"},
+			mirrorRegistryFn: func(_ *v2.Cluster, mounts []v2.MountImage, useMerge bool) error {
+				mirrored = append(mirrored, mounts...)
+				mergeUsed = useMerge
+				return nil
+			},
+		}
+
+		if err := ip.PreProcess(cluster); err != nil {
+			t.Fatalf("PreProcess failed: %v", err)
+		}
+		if len(ip.NewMounts) != 2 {
+			t.Fatalf("expected 2 arch mounts in NewMounts, got %d: %+v", len(ip.NewMounts), ip.NewMounts)
+		}
+		if ip.NewMounts[0].Arch != "amd64" || ip.NewMounts[1].Arch != "arm64" {
+			t.Fatalf("unexpected NewMounts archs: %+v", ip.NewMounts)
+		}
+		if ip.NewMounts[0].Env["CALICO_MTU"] != "1440" || ip.NewMounts[1].Env["CALICO_MTU"] != "1440" {
+			t.Fatalf("expected ExtraEnvs merged into both arch mounts: %+v", ip.NewMounts)
+		}
+		if len(cluster.Status.Mounts) != 4 {
+			t.Fatalf("expected 4 total mounts (2 rootfs + 2 calico), got %d", len(cluster.Status.Mounts))
+		}
+
+		if err := ip.MirrorRegistry(cluster); err != nil {
+			t.Fatalf("MirrorRegistry failed: %v", err)
+		}
+		if !mergeUsed {
+			t.Fatalf("expected InstallProcessor.MirrorRegistry to enable merge on mixed-arch cluster")
+		}
+		if len(mirrored) != 2 {
+			t.Fatalf("expected both calico arch mounts sent to MirrorRegistry, got %d", len(mirrored))
+		}
+
+		rtStub := &stubUpgradeRuntime{}
+		ip.Runtime = rtStub
+		if err := ip.UpgradeIfNeed(cluster); err != nil {
+			t.Fatalf("UpgradeIfNeed failed: %v", err)
+		}
+		if len(rtStub.upgradeCalls) != 0 {
+			t.Fatalf("UpgradeIfNeed should not invoke Upgrade for AppImage, got %v", rtStub.upgradeCalls)
+		}
+
+		if err := ip.RunGuest(cluster); err != nil {
+			t.Fatalf("RunGuest failed: %v", err)
+		}
+		if guestStub.applyCalls != 1 {
+			t.Fatalf("expected RunGuest to call Guest.Apply once, got %d", guestStub.applyCalls)
+		}
+	})
+
+	t.Run("override_multi_arch_app_cleans_all_old_arch_containers", func(t *testing.T) {
+		prevOverride := ForceOverride
+		ForceOverride = true
+		defer func() { ForceOverride = prevOverride }()
+
+		cluster := newMixedCluster()
+		cluster.Spec.Image = append(cluster.Spec.Image, calicoImg)
+		cluster.Status.Mounts = append(cluster.Status.Mounts,
+			v2.MountImage{Name: "old-calico-amd64", Type: v2.AppImage, ImageName: calicoImg, Arch: "amd64", MountPoint: "/mnt/old-amd"},
+			v2.MountImage{Name: "old-calico-arm64", Type: v2.AppImage, ImageName: calicoImg, Arch: "arm64", MountPoint: "/mnt/old-arm"},
+		)
+
+		mock := &multiArchMockBuildah{
+			digestByImgArch: map[string]string{
+				calicoImg + "|amd64": calicoAMD,
+				calicoImg + "|arm64": calicoARM,
+			},
+		}
+		ip := &InstallProcessor{
+			maintenanceContext: context.Background(),
+			ClusterFile:        &stubClusterFile{cluster: cluster},
+			Buildah:            mock,
+			NewImages:          []string{calicoImg},
+		}
+		if err := ip.PreProcess(cluster); err != nil {
+			t.Fatalf("override PreProcess failed: %v", err)
+		}
+		if len(mock.deletedNames) != 2 || mock.deletedNames[0] != "old-calico-amd64" || mock.deletedNames[1] != "old-calico-arm64" {
+			t.Fatalf("expected both old arch containers deleted, got %v", mock.deletedNames)
+		}
+		calicoMounts := findMountsByImageName(cluster.Status.Mounts, calicoImg)
+		if len(calicoMounts) != 2 {
+			t.Fatalf("expected 2 fresh calico mounts after override, got %+v", calicoMounts)
+		}
+		if calicoMounts[0].Name == "old-calico-amd64" || calicoMounts[1].Name == "old-calico-arm64" {
+			t.Fatalf("stale container names remained after override: %+v", calicoMounts)
+		}
+	})
+
+	t.Run("legacy_empty_arch_cluster_probes_hosts_for_multi_arch_app", func(t *testing.T) {
+		cluster := &v2.Cluster{
+			Spec: v2.ClusterSpec{
+				Image: v2.ImageList{k8sImg},
+				Hosts: []v2.Host{
+					{IPS: []string{"10.0.0.1:22"}, Roles: []string{v2.MASTER}},
+					{IPS: []string{"10.0.0.2:22"}, Roles: []string{v2.NODE}},
+				},
+			},
+			Status: v2.ClusterStatus{
+				Mounts: []v2.MountImage{
+					{
+						Name:       "rootfs-legacy",
+						Type:       v2.RootfsImage,
+						ImageName:  k8sImg,
+						Arch:       "",
+						MountPoint: "/mnt/legacy",
+						Labels:     map[string]string{v2.ImageKubeVersionKey: "v1.36.8"},
+					},
+				},
+			},
+		}
+		cluster.Name = "legacy-probe-install"
+		mock := &multiArchMockBuildah{
+			digestByImgArch: map[string]string{
+				calicoImg + "|amd64": calicoAMD,
+				calicoImg + "|arm64": calicoARM,
+			},
+		}
+		var mergeUsed bool
+		ip := &InstallProcessor{
+			maintenanceContext: context.Background(),
+			ClusterFile:        &stubClusterFile{cluster: cluster},
+			Buildah:            mock,
+			NewImages:          []string{calicoImg},
+			detectHostsArchFn: func(_ *v2.Cluster, _ []string) (map[string]string, []string, error) {
+				return map[string]string{"10.0.0.1:22": "amd64", "10.0.0.2:22": "arm64"}, []string{"amd64", "arm64"}, nil
+			},
+			mirrorRegistryFn: func(_ *v2.Cluster, _ []v2.MountImage, useMerge bool) error {
+				mergeUsed = useMerge
+				return nil
+			},
+		}
+		if err := ip.PreProcess(cluster); err != nil {
+			t.Fatalf("PreProcess failed: %v", err)
+		}
+		if len(ip.NewMounts) != 2 {
+			t.Fatalf("expected 2 arch mounts via probed cluster archs, got %+v", ip.NewMounts)
+		}
+		if err := ip.MirrorRegistry(cluster); err != nil {
+			t.Fatalf("MirrorRegistry failed: %v", err)
+		}
+		if !mergeUsed {
+			t.Fatalf("expected merge enabled when probed cluster has multiple archs")
+		}
+	})
+}
+
+func TestScaleProcessorHeterogeneousScaleUpBackfillsAppImages(t *testing.T) {
+	k8sImg := "ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.36.8"
+	calicoImg := "uhub.service.ucloud.cn/umirror/calico:v3.27.4"
+	singleAppImg := "example.com/single-app:v1"
+
+	k8sAMD := "ghcr.io/pokitpeng/sealos-k8s/kubernetes@sha256:aaaa0000amd64"
+	k8sARM := "ghcr.io/pokitpeng/sealos-k8s/kubernetes@sha256:bbbb0000arm64"
+	calicoAMD := "uhub.service.ucloud.cn/umirror/calico@sha256:11110000amd64"
+	calicoARM := "uhub.service.ucloud.cn/umirror/calico@sha256:22220000arm64"
+	singleAppAMD := "example.com/single-app@sha256:33330000amd64"
+
+	mock := &multiArchMockBuildah{
+		digestByImgArch: map[string]string{
+			k8sImg + "|amd64":       k8sAMD,
+			k8sImg + "|arm64":       k8sARM,
+			calicoImg + "|amd64":    calicoAMD,
+			calicoImg + "|arm64":    calicoARM,
+			singleAppImg + "|amd64": singleAppAMD, // single-arch app without arm64
+		},
+	}
+
+	cluster := &v2.Cluster{
+		Spec: v2.ClusterSpec{
+			Image: v2.ImageList{k8sImg, calicoImg, singleAppImg},
+			Hosts: []v2.Host{
+				{IPS: []string{"10.0.0.1:22"}, Roles: []string{v2.MASTER}},
+				{IPS: []string{"10.0.0.2:22"}, Roles: []string{v2.NODE}},
+			},
+		},
+		Status: v2.ClusterStatus{
+			Mounts: []v2.MountImage{
+				{
+					Name:       "k8s-amd64",
+					Type:       v2.RootfsImage,
+					ImageName:  k8sImg,
+					Arch:       "amd64",
+					MountPoint: "/mnt/k8s-amd64",
+					Labels:     map[string]string{v2.ImageKubeVersionKey: "v1.36.8"},
+				},
+				{
+					Name:       "calico-amd64",
+					Type:       v2.AppImage,
+					ImageName:  calicoImg,
+					Arch:       "", // legacy single-arch app mount
+					MountPoint: "/mnt/calico-amd64",
+					Env:        map[string]string{"CALICO_MTU": "1440"},
+				},
+				{
+					Name:       "single-app-amd64",
+					Type:       v2.AppImage,
+					ImageName:  singleAppImg,
+					Arch:       "amd64",
+					MountPoint: "/mnt/single-app-amd64",
+				},
+			},
+		},
+	}
+
+	var mirroredMounts []v2.MountImage
+	sp := &ScaleProcessor{
+		maintenanceContext: context.Background(),
+		Buildah:            mock,
+		NodesToJoin:        []string{"10.0.0.2:22"},
+		IsScaleUp:          true,
+		detectHostsArchFn: func(_ *v2.Cluster, hosts []string) (map[string]string, []string, error) {
+			m := make(map[string]string, len(hosts))
+			for _, h := range hosts {
+				if h == "10.0.0.1:22" {
+					m[h] = "amd64"
+				} else {
+					m[h] = "arm64"
+				}
+			}
+			return m, []string{"arm64"}, nil
+		},
+		mirrorRegistryFn: func(_ *v2.Cluster, mounts []v2.MountImage) error {
+			mirroredMounts = append(mirroredMounts, mounts...)
+			return nil
+		},
+	}
+
+	if err := sp.prepareScaleUpMounts(cluster); err != nil {
+		t.Fatalf("prepareScaleUpMounts failed: %v", err)
+	}
+
+	// calico must now have BOTH amd64 (normalized from legacy "") and arm64 mounts persisted in Status.Mounts.
+	calicoMounts := findMountsByImageName(cluster.Status.Mounts, calicoImg)
+	if len(calicoMounts) != 2 {
+		t.Fatalf("expected 2 calico mounts (amd64 + arm64), got %+v", calicoMounts)
+	}
+	if calicoMounts[0].Arch != "amd64" || calicoMounts[1].Arch != "arm64" {
+		t.Fatalf("expected calico archs [amd64 arm64], got %+v", calicoMounts)
+	}
+	if calicoMounts[1].Env["CALICO_MTU"] != "1440" {
+		t.Fatalf("expected backfilled arm64 calico mount to preserve env, got %+v", calicoMounts[1].Env)
+	}
+
+	// single-arch app must gracefully remain at 1 amd64 mount without blocking scale-up.
+	singleMounts := findMountsByImageName(cluster.Status.Mounts, singleAppImg)
+	if len(singleMounts) != 1 || singleMounts[0].Arch != "amd64" {
+		t.Fatalf("expected single-arch app untouched at 1 amd64 mount, got %+v", singleMounts)
+	}
+
+	// MountRootfs non-app filter must still exclude all AppImage mounts.
+	nonAppMounts, err := sortAndFilterNoneApplicationMounts(cluster)
+	if err != nil {
+		t.Fatalf("sortAndFilterNoneApplicationMounts failed: %v", err)
+	}
+	if len(nonAppMounts) != 2 {
+		t.Fatalf("expected only 2 rootfs mounts for MountRootfs, got %d: %+v", len(nonAppMounts), nonAppMounts)
+	}
+
+	// MirrorRegistry must include BOTH rootfs mounts AND the newly backfilled arm64 calico mount!
+	if err := sp.MirrorRegistry(cluster); err != nil {
+		t.Fatalf("MirrorRegistry failed: %v", err)
+	}
+	if len(mirroredMounts) != 3 {
+		t.Fatalf("expected 3 mounts in MirrorRegistry (2 rootfs + 1 backfilled calico arm64), got %d: %+v", len(mirroredMounts), mirroredMounts)
+	}
+	foundCalicoARM := false
+	for _, m := range mirroredMounts {
+		if m.ImageName == calicoImg && m.Arch == "arm64" {
+			foundCalicoARM = true
+			break
+		}
+	}
+	if !foundCalicoARM {
+		t.Fatalf("expected backfilled arm64 calico mount in MirrorRegistry list, got %+v", mirroredMounts)
 	}
 }

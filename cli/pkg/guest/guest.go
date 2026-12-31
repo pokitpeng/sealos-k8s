@@ -60,6 +60,20 @@ func mountsNeedArchFilter(mounts []v2.MountImage) bool {
 	return false
 }
 
+func hasDuplicateAppImage(mounts []v2.MountImage) bool {
+	seen := make(map[string]struct{})
+	for i := range mounts {
+		if !mounts[i].IsApplication() || mounts[i].ImageName == "" {
+			continue
+		}
+		if _, ok := seen[mounts[i].ImageName]; ok {
+			return true
+		}
+		seen[mounts[i].ImageName] = struct{}{}
+	}
+	return false
+}
+
 func (d *Default) Apply(cluster *v2.Cluster, mounts []v2.MountImage, targetHosts []string) error {
 	envGetter := env.NewEnvProcessor(cluster)
 	execer, err := d.getExecer(cluster)
@@ -74,6 +88,22 @@ func (d *Default) Apply(cluster *v2.Cluster, mounts []v2.MountImage, targetHosts
 			return err
 		}
 	}
+
+	master0 := cluster.GetMaster0IPAndPort()
+	if hasDuplicateAppImage(mounts) && master0 != "" && hostArchMap[master0] == "" {
+		masterArchMap, _, err := exec.DetectHostsArch(execer, []string{master0})
+		if err != nil {
+			return err
+		}
+		if hostArchMap == nil {
+			hostArchMap = make(map[string]string, 1)
+		}
+		for h, a := range masterArchMap {
+			hostArchMap[h] = a
+		}
+	}
+
+	selectedAppIdx := v2.SelectAppMountIndicesForArch(mounts, hostArchMap[master0])
 
 	for i, m := range mounts {
 		logicalIdx := i
@@ -111,7 +141,10 @@ func (d *Default) Apply(cluster *v2.Cluster, mounts []v2.MountImage, targetHosts
 				return err
 			}
 		case m.IsApplication():
-			// on run on the first master
+			if !selectedAppIdx[i] {
+				continue
+			}
+			// only run on the first master
 			envs := withMaintenanceInherit(
 				cluster, maps.Merge(m.Env, envGetter.Getenv(cluster.GetMaster0IP())),
 			)

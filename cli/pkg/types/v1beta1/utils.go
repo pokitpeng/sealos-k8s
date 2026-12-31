@@ -159,6 +159,82 @@ func (c *Cluster) GetRootfsImages() []MountImage {
 	return ret
 }
 
+// SelectAppMountIndicesForArch selects at most one AppImage mount index per
+// logical ImageName for execution/copying on master0. Selection priority for a
+// logical AppImage with multiple architecture mounts is:
+//  1. Explicit architecture match against targetArch;
+//  2. Legacy mount with empty Arch;
+//  3. First mount in slice order.
+func SelectAppMountIndicesForArch(mounts []MountImage, targetArch string) map[int]bool {
+	selected := make(map[int]bool)
+	if len(mounts) == 0 {
+		return selected
+	}
+	normTarget := NormalizeArch(targetArch)
+
+	var order []string
+	grouped := make(map[string][]int)
+	for i := range mounts {
+		if !mounts[i].IsApplication() {
+			continue
+		}
+		if mounts[i].ImageName == "" {
+			selected[i] = true
+			continue
+		}
+		if _, exists := grouped[mounts[i].ImageName]; !exists {
+			order = append(order, mounts[i].ImageName)
+		}
+		grouped[mounts[i].ImageName] = append(grouped[mounts[i].ImageName], i)
+	}
+
+	for _, imgName := range order {
+		idxs := grouped[imgName]
+		if len(idxs) == 1 {
+			selected[idxs[0]] = true
+			continue
+		}
+		chosen := -1
+		if normTarget != "" {
+			for _, idx := range idxs {
+				if mounts[idx].Arch != "" && NormalizeArch(mounts[idx].Arch) == normTarget {
+					chosen = idx
+					break
+				}
+			}
+		}
+		if chosen == -1 {
+			for _, idx := range idxs {
+				if mounts[idx].Arch == "" {
+					chosen = idx
+					break
+				}
+			}
+		}
+		if chosen == -1 {
+			chosen = idxs[0]
+		}
+		selected[chosen] = true
+	}
+	return selected
+}
+
+// SelectAppMountsForArch returns the deduplicated list of AppImage mounts
+// selected for targetArch, preserving original slice order.
+func SelectAppMountsForArch(mounts []MountImage, targetArch string) []MountImage {
+	selected := SelectAppMountIndicesForArch(mounts, targetArch)
+	if len(selected) == 0 {
+		return nil
+	}
+	ret := make([]MountImage, 0, len(selected))
+	for i := range mounts {
+		if selected[i] {
+			ret = append(ret, mounts[i])
+		}
+	}
+	return ret
+}
+
 func (c *Cluster) FindImage(name string) (int, *MountImage) {
 	for i, img := range c.Status.Mounts {
 		if img.ImageName == name {

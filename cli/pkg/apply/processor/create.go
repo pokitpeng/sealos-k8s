@@ -159,6 +159,9 @@ func (c *CreateProcessor) MountRootfs(cluster *v2.Cluster) error {
 
 func (c *CreateProcessor) MirrorRegistry(cluster *v2.Cluster) error {
 	logger.Info("Executing pipeline MirrorRegistry in CreateProcessor.")
+	if hasMultiArchMounts(cluster.Status.Mounts) {
+		return MirrorRegistryWithMerge(cluster, cluster.Status.Mounts)
+	}
 	return MirrorRegistry(cluster, cluster.Status.Mounts)
 }
 

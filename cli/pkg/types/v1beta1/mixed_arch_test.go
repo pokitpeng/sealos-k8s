@@ -188,3 +188,30 @@ func TestReplaceRootfsImageUpgradesEachArchIndependently(t *testing.T) {
 		t.Fatalf("expected old image removed from Spec.Image, got %v", cluster.Spec.Image)
 	}
 }
+
+func TestSelectAppMountsForArch(t *testing.T) {
+	mounts := []MountImage{
+		{Name: "rootfs-amd64", Type: RootfsImage, ImageName: "k8s:v1.36.8", Arch: "amd64"},
+		{Name: "calico-amd64", Type: AppImage, ImageName: "calico:v3.27.4", Arch: "amd64"},
+		{Name: "calico-arm64", Type: AppImage, ImageName: "calico:v3.27.4", Arch: "arm64"},
+		{Name: "openebs-amd64", Type: AppImage, ImageName: "openebs:v4.0", Arch: "amd64"},
+		{Name: "legacy-helm", Type: AppImage, ImageName: "helm:v3.16", Arch: ""},
+		{Name: "legacy-helm-arm64", Type: AppImage, ImageName: "helm:v3.16", Arch: "arm64"},
+	}
+
+	gotAMD := SelectAppMountsForArch(mounts, "amd64")
+	if len(gotAMD) != 3 {
+		t.Fatalf("expected 3 app mounts for amd64, got %d: %+v", len(gotAMD), gotAMD)
+	}
+	if gotAMD[0].Name != "calico-amd64" || gotAMD[1].Name != "openebs-amd64" || gotAMD[2].Name != "legacy-helm" {
+		t.Fatalf("unexpected amd64 app selection: %+v", gotAMD)
+	}
+
+	gotARM := SelectAppMountsForArch(mounts, "arm64")
+	if len(gotARM) != 3 {
+		t.Fatalf("expected 3 app mounts for arm64, got %d: %+v", len(gotARM), gotARM)
+	}
+	if gotARM[0].Name != "calico-arm64" || gotARM[1].Name != "openebs-amd64" || gotARM[2].Name != "legacy-helm-arm64" {
+		t.Fatalf("unexpected arm64 app selection: %+v", gotARM)
+	}
+}

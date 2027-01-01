@@ -12,6 +12,9 @@ distributed under the License is distributed on an "AS IS" BASIS,
 WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
+
+Modified Notice (sealos-k8s, 2026-12-31):
+- Use isolated crictl binary and explicit runtime endpoint in restartStaticPod.
 */
 
 package kubernetes
@@ -35,7 +38,8 @@ func (k *KubeadmRuntime) copyMasterKubeConfig(host string) error {
 }
 
 func (k *KubeadmRuntime) restartStaticPod(component string) error {
-	containerQuery := fmt.Sprintf("crictl ps --state Running --name '^%s$' -o json", component)
+	crictlPrefix := k.crictlCommandPrefix(false)
+	containerQuery := fmt.Sprintf("%s ps --state Running --name '^%s$' -o json", crictlPrefix, component)
 	type crictlPS struct {
 		Containers []struct {
 			ID string `json:"id"`
@@ -66,7 +70,7 @@ func (k *KubeadmRuntime) restartStaticPod(component string) error {
 				}
 				if err = k.sshCmdAsync(
 					m,
-					"crictl --timeout=30s stop --timeout=10 "+shellArgument(container.ID),
+					crictlPrefix+" --timeout=30s stop --timeout=10 "+shellArgument(container.ID),
 				); err != nil {
 					return err
 				}

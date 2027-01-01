@@ -12,6 +12,9 @@ distributed under the License is distributed on an "AS IS" BASIS,
 WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
+
+Modified Notice (sealos-k8s, 2026-12-31):
+- Prepend isolated SEALOS_SYS_CRI_BIN_DIR to PATH for kubeadm commands when configured.
 */
 
 package kubernetes
@@ -63,7 +66,7 @@ func (k *KubeadmRuntime) Command(cmdType CommandType) (cmd string) {
 	}
 
 	if cmdType == InitMaster || cmdType == JoinMaster {
-		return fmt.Sprintf("%s%s%s", cmd, vlogToStr(k.klogLevel), " --ignore-preflight-errors=SystemVerification")
+		return k.withCRIBinPath(fmt.Sprintf("%s%s%s", cmd, vlogToStr(k.klogLevel), " --ignore-preflight-errors=SystemVerification"))
 	}
-	return fmt.Sprintf("%s%s", cmd, vlogToStr(k.klogLevel))
+	return k.withCRIBinPath(fmt.Sprintf("%s%s", cmd, vlogToStr(k.klogLevel)))
 }

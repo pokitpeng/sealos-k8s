@@ -14,6 +14,9 @@ distributed under the License is distributed on an "AS IS" BASIS,
 WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
+
+Modified Notice (sealos-k8s, 2026-12-31):
+- Added isolated sealos-containerd socket, config, and crictl path constants.
 */
 
 package cri
@@ -23,6 +26,12 @@ import (
 )
 
 const (
+	// CRISocketSealosContainerd is the isolated sealos-containerd CRI endpoint
+	CRISocketSealosContainerd = "/run/sealos-containerd/containerd.sock"
+	// DefaultSealosContainerdConfig is the isolated sealos-containerd config file
+	DefaultSealosContainerdConfig = "/etc/sealos-containerd/config.toml"
+	// DefaultSealosCrictlPath is the isolated crictl binary installed by sealos-k8s
+	DefaultSealosCrictlPath = "/opt/sealos-cri/bin/crictl"
 	// CRISocketContainerd is the containerd CRI endpoint
 	CRISocketContainerd = "/run/containerd/containerd.sock"
 	// CRISocketCRIO is the cri-o CRI endpoint

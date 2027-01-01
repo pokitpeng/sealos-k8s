@@ -11,6 +11,10 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// Modified Notice (sealos-k8s, 2026-12-31):
+// - Pass --cri-socket and isolated CRI bin PATH to kubeadm reset so host Docker
+//   or system containerd is never touched during sealos reset.
 
 package kubernetes
 
@@ -66,9 +70,20 @@ func (k *KubeadmRuntime) resetMasters(nodes []string) {
 	}
 }
 
+func (k *KubeadmRuntime) buildResetNodeCommand() string {
+	kubeadmReset := fmt.Sprintf("kubeadm reset -f%s", vlogToStr(k.klogLevel))
+	if k.cluster != nil {
+		if criEndpoint := k.cluster.GetCRIEndpoint(); criEndpoint != "" {
+			kubeadmReset = fmt.Sprintf("%s --cri-socket %s", kubeadmReset, shellArgument("unix://"+criEndpoint))
+		}
+	}
+	kubeadmReset = k.withCRIBinPath(kubeadmReset)
+	return fmt.Sprintf("if which kubeadm;then %s;fi && "+cleanKubernetesFiles, kubeadmReset, k.getEtcdDataDir())
+}
+
 func (k *KubeadmRuntime) resetNode(node string, cleanHook func()) error {
 	logger.Info("start to reset node: %s", node)
-	resetCmd := fmt.Sprintf(remoteCleanMasterOrNode, vlogToStr(k.klogLevel), k.getEtcdDataDir())
+	resetCmd := k.buildResetNodeCommand()
 
 	resetCmdErr := k.sshCmdAsync(node, resetCmd)
 	if cleanHook != nil {

@@ -1,7 +1,7 @@
 [Unit]
 Description=image-cri-shim
-After=containerd.service
-Wants=containerd.service
+After=sealos-containerd.service
+Wants=sealos-containerd.service
 
 [Service]
 ExecStart={{ default "/usr/bin" .BIN_DIR }}/image-cri-shim -f /etc/image-cri-shim.yaml

@@ -11,6 +11,9 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// Modified Notice (sealos-k8s, 2026-12-31):
+// - Use isolated crictl binary and explicit CRI/image endpoints during imagePull.
 
 package kubernetes
 
@@ -86,8 +89,9 @@ func (k *KubeadmRuntime) imagePull(hostAndPort, version string) error {
 	}
 	logger.Info("start to pull images: %s", strings.Join(newImageList, ", "))
 
+	crictlPrefix := k.crictlCommandPrefix(true)
 	for _, image := range newImageList {
-		imagePullCmd := fmt.Sprintf("crictl pull %s", image)
+		imagePullCmd := fmt.Sprintf("%s pull %s", crictlPrefix, image)
 		if err := k.sshCmdAsync(hostAndPort, imagePullCmd); err != nil {
 			return fmt.Errorf("pull image %s failed, error: %s", image, err.Error())
 		}

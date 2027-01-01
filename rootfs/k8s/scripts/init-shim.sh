@@ -13,20 +13,28 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# Modified for sealos-k8s: secure config permissions and wait for shim socket readiness.
+# Modified for sealos-k8s: secure config permissions, isolated crictl.yaml (never overwrite /etc/crictl.yaml),
+# and wait for shim socket readiness.
 
 set -euo pipefail
 
 cd "$(dirname "$0")" >/dev/null 2>&1 || exit 1
 source common.sh
 readonly BIN_DIR=${BIN_DIR:-/usr/bin}
+readonly CRI_CONFIG=${SEALOS_SYS_CRI_CONFIG:-/etc/sealos-containerd/config.toml}
+readonly CRI_CONFIG_DIR=$(dirname "${CRI_CONFIG}")
 readonly SHIM_SOCK_RAW=${SEALOS_SYS_IMAGE_ENDPOINT:-/var/run/image-cri-shim.sock}
 readonly SHIM_SOCK=${SHIM_SOCK_RAW#unix://}
 
 cp -f ../etc/image-cri-shim.service /etc/systemd/system/
 install -m 0600 ../etc/image-cri-shim.yaml /etc/image-cri-shim.yaml
 install -m 0755 ../cri/image-cri-shim "${BIN_DIR}/image-cri-shim"
-[ -f ../etc/crictl.yaml ] && cp -f ../etc/crictl.yaml /etc/crictl.yaml
+
+# Place crictl.yaml strictly inside the isolated config directory so host /etc/crictl.yaml is never overwritten.
+if [ -f ../etc/crictl.yaml ]; then
+  mkdir -p "${CRI_CONFIG_DIR}"
+  cp -f ../etc/crictl.yaml "${CRI_CONFIG_DIR}/crictl.yaml"
+fi
 
 systemctl enable image-cri-shim.service
 systemctl daemon-reload

@@ -11,11 +11,18 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// Modified Notice (sealos-k8s, 2026-12-31):
+// - Inject per-host role flags (SEALOS_SYS_IS_MASTER, SEALOS_SYS_IS_REGISTRY)
+//   into bootstrap shell envs so check.sh performs role-aware port/storage checks.
 
 package bootstrap
 
 import (
 	"context"
+	"strconv"
+
+	"golang.org/x/exp/slices"
 
 	"github.com/labring/sealos/pkg/constants"
 	"github.com/labring/sealos/pkg/env"
@@ -78,9 +85,16 @@ func NewContextFrom(cluster *v2.Cluster, contexts ...context.Context) Context {
 		rootfsEnvs = v2.MergeEnvWithBuiltinKeys(rootfsImage.Env, *rootfsImage)
 	}
 
+	masters := cluster.GetMasterIPAndPortList()
+	registries := cluster.GetRegistryIPAndPortList()
+
 	// bootstrap process depends on the envs in the rootfs image
 	shellWrapper := func(host, shell string) string {
-		envs := maps.Merge(rootfsEnvs, envProcessor.Getenv(host))
+		roleEnvs := map[string]string{
+			"SEALOS_SYS_IS_MASTER":   strconv.FormatBool(slices.Contains(masters, host)),
+			"SEALOS_SYS_IS_REGISTRY": strconv.FormatBool(slices.Contains(registries, host)),
+		}
+		envs := maps.Merge(rootfsEnvs, envProcessor.Getenv(host), roleEnvs)
 		return stringsutil.RenderShellWithEnv(shell, envs)
 	}
 	return &realContext{

@@ -12,11 +12,18 @@ distributed under the License is distributed on an "AS IS" BASIS,
 WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
+
+Modified Notice (sealos-k8s, 2026-12-31):
+- Added multi-arch mount selection helpers and per-arch rootfs replacement.
+- Added Cluster.GetCRIEndpoint, Cluster.GetCRIConfig, and Cluster.GetCRIBinDir
+  to read isolated CRI runtime configuration from rootfs environment variables.
 */
 
 package v1beta1
 
 import (
+	"strings"
+
 	"github.com/Masterminds/semver/v3"
 	"golang.org/x/exp/slices"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -403,6 +410,48 @@ func (c *Cluster) GetImageEndpoint() string {
 		return root.Env[ImageImageEndpointSysKey]
 	}
 	return "/var/run/image-cri-shim.sock"
+}
+
+// GetCRIEndpoint returns the normalized CRI runtime socket path configured via
+// SEALOS_SYS_CRI_ENDPOINT on the cluster rootfs image, or empty string if unset.
+func (c *Cluster) GetCRIEndpoint() string {
+	if c == nil {
+		return ""
+	}
+	if root := c.GetRootfsImage(); root != nil {
+		if ep := strings.TrimSpace(root.Env[ImageCRIEndpointSysKey]); ep != "" {
+			return strings.TrimPrefix(ep, "unix://")
+		}
+	}
+	return ""
+}
+
+// GetCRIConfig returns the container runtime config file path configured via
+// SEALOS_SYS_CRI_CONFIG on the cluster rootfs image, or empty string if unset.
+func (c *Cluster) GetCRIConfig() string {
+	if c == nil {
+		return ""
+	}
+	if root := c.GetRootfsImage(); root != nil {
+		if cfg := strings.TrimSpace(root.Env[ImageCRIConfigSysKey]); cfg != "" {
+			return cfg
+		}
+	}
+	return ""
+}
+
+// GetCRIBinDir returns the isolated CRI binary directory configured via
+// SEALOS_SYS_CRI_BIN_DIR on the cluster rootfs image, or empty string if unset.
+func (c *Cluster) GetCRIBinDir() string {
+	if c == nil {
+		return ""
+	}
+	if root := c.GetRootfsImage(); root != nil {
+		if dir := strings.TrimSpace(root.Env[ImageCRIBinDirSysKey]); dir != "" {
+			return dir
+		}
+	}
+	return ""
 }
 
 func (c *Cluster) GetLvscareImage() string {

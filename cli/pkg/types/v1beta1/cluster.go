@@ -11,6 +11,11 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// Modified Notice (sealos-k8s, 2026-12-31):
+// - Added MountImage.Arch field and architecture normalization/matching helpers.
+// - Added isolated CRI system environment keys (SEALOS_SYS_CRI_ENDPOINT,
+//   SEALOS_SYS_CRI_CONFIG, SEALOS_SYS_CRI_BIN_DIR).
 
 package v1beta1
 
@@ -64,6 +69,9 @@ const (
 	ImageSealosVersionEnvSysKey = "SEALOS_SYS_SEALOS_VERSION"
 	ImageRunModeEnvSysKey       = "SEALOS_SYS_RUN_MODE"
 	ImageImageEndpointSysKey    = "SEALOS_SYS_IMAGE_ENDPOINT"
+	ImageCRIEndpointSysKey      = "SEALOS_SYS_CRI_ENDPOINT"
+	ImageCRIConfigSysKey        = "SEALOS_SYS_CRI_CONFIG"
+	ImageCRIBinDirSysKey        = "SEALOS_SYS_CRI_BIN_DIR"
 )
 
 const (

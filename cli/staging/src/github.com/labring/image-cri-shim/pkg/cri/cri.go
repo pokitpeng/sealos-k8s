@@ -17,6 +17,13 @@ Modified Notice (sealos-k8s, 2026-12-30):
 - Updated ContainerdRuntime.processConfigFile to parse containerd 2.x (version = 3)
   CRI runtime plugin configuration (`plugins."io.containerd.cri.v1.runtime"`) in
   addition to legacy containerd 1.x (`plugins."io.containerd.grpc.v1.cri"`).
+Modified Notice (sealos-k8s, 2026-12-31):
+- Made ContainerdRuntime fail closed when --config is explicitly specified (or when
+  using isolated sealos-containerd socket) and the config file does not exist,
+  preventing silent fallback to host /etc/containerd/config.toml.
+- Added isolated /opt/sealos-cri/bin/crictl lookup support in ContainerdRuntime.
+- Prioritized /run/sealos-containerd/containerd.sock in DetectCRISocket and added
+  DetectCRISocketWithPreferred for explicit --socket-path verification.
 */
 
 package cri
@@ -54,9 +61,35 @@ type ContainerRuntime interface {
 
 // ContainerdRuntime is a struct that interfaces with the CRI
 type ContainerdRuntime struct {
-	exec      utilsexec.Interface
-	criSocket string
-	config    string
+	exec           utilsexec.Interface
+	criSocket      string
+	config         string
+	explicitConfig bool
+	crictlBin      string
+}
+
+var sealosCrictlPath = DefaultSealosCrictlPath
+
+func isExecutableFile(p string) bool {
+	info, err := os.Stat(p)
+	if err != nil || info.IsDir() {
+		return false
+	}
+	return info.Mode()&0o111 != 0
+}
+
+func resolveCrictlBinary(execer utilsexec.Interface, criSocket string) (string, error) {
+	rawSocket := strings.TrimPrefix(strings.TrimSpace(criSocket), "unix://")
+	if rawSocket == CRISocketSealosContainerd && isExecutableFile(sealosCrictlPath) {
+		return sealosCrictlPath, nil
+	}
+	if bin, err := execer.LookPath("crictl"); err == nil {
+		return bin, nil
+	}
+	if isExecutableFile(sealosCrictlPath) {
+		return sealosCrictlPath, nil
+	}
+	return "", fmt.Errorf("crictl is required for container runtime: not found in PATH or %s", sealosCrictlPath)
 }
 
 // CRIORuntime is a struct that interfaces with the CRI
@@ -97,15 +130,28 @@ func NewContainerRuntime(
 	execer utilsexec.Interface,
 	criSocket, config string,
 ) (ContainerRuntime, error) {
-	var toolNames string
 	var runtime ContainerRuntime
+	criSocket = strings.TrimSpace(criSocket)
+	config = strings.TrimSpace(config)
+	explicitConfig := config != ""
 
 	if criSocket != CRISocketDocker {
-		toolNames = "crictl"
+		crictlBin, err := resolveCrictlBinary(execer, criSocket)
+		if err != nil {
+			return nil, err
+		}
 		if criSocket == CRISocketCRIO {
-			toolNames = "crictl,crio-status"
+			if _, err := execer.LookPath("crio-status"); err != nil {
+				return nil, fmt.Errorf("crio-status is required for container runtime: %w", err)
+			}
 			runtime = &CRIORuntime{
-				ContainerdRuntime{execer, criSocket, config},
+				ContainerdRuntime{
+					exec:           execer,
+					criSocket:      criSocket,
+					config:         config,
+					explicitConfig: explicitConfig,
+					crictlBin:      crictlBin,
+				},
 			}
 		} else {
 			// !!! temporary work around crictl warning:
@@ -115,26 +161,31 @@ func NewContainerRuntime(
 				criSocket = "unix://" + criSocket
 			}
 			runtime = &ContainerdRuntime{
-				execer, criSocket, config,
+				exec:           execer,
+				criSocket:      criSocket,
+				config:         config,
+				explicitConfig: explicitConfig,
+				crictlBin:      crictlBin,
 			}
 		}
 	} else {
-		toolNames = "docker"
-		runtime = &DockerRuntime{execer}
-	}
-	for _, toolName := range strings.Split(toolNames, ",") {
-		if _, err := execer.LookPath(toolName); err != nil {
-			return nil, fmt.Errorf("%s is required for container runtime: %w", toolName, err)
+		if _, err := execer.LookPath("docker"); err != nil {
+			return nil, fmt.Errorf("docker is required for container runtime: %w", err)
 		}
+		runtime = &DockerRuntime{execer}
 	}
 	return runtime, nil
 }
 
 // IsRunning checks if runtime is running
 func (runtime *ContainerdRuntime) IsRunning() error {
+	crictlBin := runtime.crictlBin
+	if crictlBin == "" {
+		crictlBin = "crictl"
+	}
 	// nosemgrep: trailofbits.go.invalid-usage-of-modified-variable.invalid-usage-of-modified-variable
 	cmd := runtime.exec.Command(
-		"crictl",
+		crictlBin,
 		"-r",
 		runtime.criSocket,
 		"info",
@@ -189,15 +240,32 @@ func (runtime *ContainerdRuntime) CGroupDriver() (string, error) {
 	if err := runtime.IsRunning(); err != nil {
 		return "", err
 	}
-	runtime.configFile()
+	if err := runtime.resolveConfigFile(); err != nil {
+		return "", err
+	}
 	return runtime.processConfigFile()
 }
 
-func (runtime *ContainerdRuntime) configFile() {
+func (runtime *ContainerdRuntime) resolveConfigFile() error {
 	const defaultConfig = "/etc/containerd/config.toml"
-	if !file.IsExist(runtime.config) {
-		runtime.config = defaultConfig
+	cfg := strings.TrimSpace(runtime.config)
+	if runtime.explicitConfig || cfg != "" {
+		if !file.IsExist(cfg) {
+			return fmt.Errorf("specified containerd config file %q does not exist", cfg)
+		}
+		runtime.config = cfg
+		return nil
 	}
+	rawSocket := strings.TrimPrefix(strings.TrimSpace(runtime.criSocket), "unix://")
+	if rawSocket == CRISocketSealosContainerd {
+		if !file.IsExist(DefaultSealosContainerdConfig) {
+			return fmt.Errorf("isolated sealos-containerd config file %q does not exist", DefaultSealosContainerdConfig)
+		}
+		runtime.config = DefaultSealosContainerdConfig
+		return nil
+	}
+	runtime.config = defaultConfig
+	return nil
 }
 
 func (runtime *ContainerdRuntime) processConfigFile() (string, error) {
@@ -281,6 +349,9 @@ func (runtime *ContainerdRuntime) processConfigFile() (string, error) {
 
 // detectCRISocketImpl is separated out only for test purposes, DON'T call it directly, use DetectCRISocket instead
 func detectCRISocketImpl(isSocket func(string) bool, knownCRISockets []string) (string, error) {
+	if isSocket(CRISocketSealosContainerd) {
+		return CRISocketSealosContainerd, nil
+	}
 	foundCRISockets := []string{}
 
 	for _, socket := range knownCRISockets {
@@ -305,7 +376,25 @@ func detectCRISocketImpl(isSocket func(string) bool, knownCRISockets []string) (
 	}
 }
 
-// DetectCRISocket uses a list of known CRI sockets to detect one. If more than one or none is discovered, an error is returned.
+func detectCRISocketWithPreferredImpl(isSocket func(string) bool, preferred string, knownCRISockets []string) (string, error) {
+	preferred = strings.TrimPrefix(strings.TrimSpace(preferred), "unix://")
+	if preferred != "" {
+		if !isSocket(preferred) {
+			return "", fmt.Errorf("specified CRI socket %q does not exist or is not a socket", preferred)
+		}
+		return preferred, nil
+	}
+	return detectCRISocketImpl(isSocket, knownCRISockets)
+}
+
+// DetectCRISocket uses a list of known CRI sockets to detect one, prioritizing
+// the isolated sealos-containerd socket when present.
 func DetectCRISocket() (string, error) {
 	return detectCRISocketImpl(isExistingSocket, defaultKnownCRISockets)
+}
+
+// DetectCRISocketWithPreferred returns the preferred CRI socket if specified
+// and present (failing closed if missing), otherwise falls back to DetectCRISocket.
+func DetectCRISocketWithPreferred(preferred string) (string, error) {
+	return detectCRISocketWithPreferredImpl(isExistingSocket, preferred, defaultKnownCRISockets)
 }

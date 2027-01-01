@@ -276,8 +276,8 @@ download_file "${RUNC_URL}" "${STAGE_DIR}/cri/runc"
 chmod 0755 "${STAGE_DIR}/cri/runc"
 
 download_file "${CRICTL_URL}" "${DL_DIR}/crictl.tar.gz"
-tar -xzf "${DL_DIR}/crictl.tar.gz" -C "${STAGE_DIR}/bin/" crictl
-chmod 0755 "${STAGE_DIR}/bin/crictl"
+tar -xzf "${DL_DIR}/crictl.tar.gz" -C "${STAGE_DIR}/cri/" crictl
+chmod 0755 "${STAGE_DIR}/cri/crictl"
 
 download_file "${REGISTRY_URL}" "${DL_DIR}/registry.tar.gz"
 tar -xzf "${DL_DIR}/registry.tar.gz" -C "${STAGE_DIR}/cri/" registry

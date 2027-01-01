@@ -11,6 +11,10 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// Modified Notice (sealos-k8s, 2026-12-31):
+// - Added mixed-arch scale-up support and multi-arch AppImage backfill/merge.
+// - Passed cluster networking/role context to ContainerdChecker in JoinCheck.
 
 package processor
 
@@ -179,11 +183,15 @@ func (c *ScaleProcessor) JoinCheck(cluster *v2.Cluster) error {
 	ips = append(ips, cluster.GetMaster0IPAndPort())
 	scales = append(c.MastersToJoin, c.NodesToJoin...)
 	ips = append(ips, scales...)
+	if c.ClusterFile != nil && c.ClusterFile.GetRuntimeConfig() == nil {
+		_ = c.ClusterFile.Process()
+	}
+	opts := buildContainerdCheckerOptions(cluster, c.ClusterFile, nil, c.MastersToJoin)
 	return NewCheckError(
 		checker.RunCheckList(
 			[]checker.Interface{
 				checker.NewIPsHostChecker(ips),
-				checker.NewContainerdChecker(scales),
+				checker.NewContainerdCheckerWithOptions(scales, opts),
 			},
 			cluster,
 			checker.PhasePre,

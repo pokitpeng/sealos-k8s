@@ -12,6 +12,10 @@ distributed under the License is distributed on an "AS IS" BASIS,
 WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
+
+Modified Notice (sealos-k8s, 2026-12-31):
+- Updated `sealctl cri socket` to honor explicit --socket-path via
+  cri.DetectCRISocketWithPreferred and exit non-zero on error.
 */
 
 package cmd
@@ -50,10 +54,10 @@ func newCRISocketCmd() *cobra.Command {
 		Use:   "socket",
 		Short: "cri manager socket",
 		Run: func(cmd *cobra.Command, args []string) {
-			criSocket, err := cri.DetectCRISocket()
+			criSocket, err := cri.DetectCRISocketWithPreferred(criSocketPath)
 			if err != nil {
 				logger.Error(err)
-				return
+				os.Exit(1)
 			}
 			fmt.Println(criSocket)
 		},

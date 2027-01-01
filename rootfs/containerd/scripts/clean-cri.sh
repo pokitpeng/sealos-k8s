@@ -14,8 +14,8 @@
 # limitations under the License.
 cd "$(dirname "$0")" >/dev/null 2>&1 || exit
 source common.sh
-storage=${1:-/var/lib/containerd}
+storage=${1:-${criData:-/var/lib/sealos-containerd}}
 
 bash clean-containerd.sh "${storage}"
 
-logger "clean containerd cri success"
+logger "clean sealos-containerd cri success"

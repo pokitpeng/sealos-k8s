@@ -11,20 +11,40 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// Modified Notice (sealos-k8s, 2026-12-31):
+// - Replaced blanket host containerd/docker rejection in ContainerdChecker with
+//   targeted conflict preflight checks for isolated sealos-containerd coexistence:
+//   (1) isolated runtime & Kubernetes residue checks (allowing host Docker /
+//   system containerd), (2) role-aware Kubernetes & registry port occupancy
+//   checks, and (3) host route / Docker bridge CIDR overlap checks against
+//   cluster PodSubnet and ServiceSubnet.
 
 package checker
 
 import (
 	"errors"
 	"fmt"
+	"net/netip"
 	"strconv"
+	"strings"
 	"time"
+
+	"golang.org/x/exp/slices"
 
 	"github.com/labring/sealos/pkg/exec"
 	"github.com/labring/sealos/pkg/ssh"
 	v2 "github.com/labring/sealos/pkg/types/v1beta1"
 	"github.com/labring/sealos/pkg/utils/confirm"
 	"github.com/labring/sealos/pkg/utils/logger"
+	"github.com/labring/sealos/pkg/utils/maps"
+)
+
+const (
+	DefaultPodSubnet         = "100.64.0.0/10"
+	DefaultServiceSubnet     = "10.96.0.0/22"
+	DefaultRegistryPort      = 5000
+	DefaultIsolatedCRISocket = "/run/sealos-containerd/containerd.sock"
 )
 
 type HostChecker struct {
@@ -106,12 +126,32 @@ func confirmNonOddMasters() error {
 	return nil
 }
 
+// ContainerdCheckerOptions carries optional cluster networking, role, and
+// registry context for preflight conflict checks.
+type ContainerdCheckerOptions struct {
+	PodSubnet     string
+	ServiceSubnet string
+	RegistryPort  string
+	MasterIPs     []string
+	RegistryIPs   []string
+	CRIEndpoint   string
+}
+
 type ContainerdChecker struct {
-	IPs []string
+	IPs     []string
+	Options ContainerdCheckerOptions
+	execer  exec.Interface
 }
 
 func NewContainerdChecker(ips []string) Interface {
 	return &ContainerdChecker{IPs: ips}
+}
+
+func NewContainerdCheckerWithOptions(ips []string, opts ContainerdCheckerOptions) Interface {
+	return &ContainerdChecker{
+		IPs:     ips,
+		Options: opts,
+	}
 }
 
 func (a ContainerdChecker) Check(cluster *v2.Cluster, _ string) error {
@@ -119,21 +159,345 @@ func (a ContainerdChecker) Check(cluster *v2.Cluster, _ string) error {
 	if len(a.IPs) != 0 {
 		ipList = a.IPs
 	}
-	sshClient := ssh.NewCacheClientFromCluster(cluster, false)
-	execer, err := exec.New(sshClient)
-	if err != nil {
-		return err
+	if len(ipList) == 0 {
+		return nil
 	}
-	return checkContainerd(execer, ipList)
+	execer := a.execer
+	if execer == nil {
+		sshClient := ssh.NewCacheClientFromCluster(cluster, false)
+		var err error
+		execer, err = exec.New(sshClient)
+		if err != nil {
+			return err
+		}
+	}
+	opts := resolveContainerdCheckerOptions(cluster, a.Options)
+	return checkIsolatedHostConflicts(execer, ipList, opts)
 }
 
-// Check whether the containerd is installed
-func checkContainerd(s exec.Interface, ipList []string) error {
-	logger.Info("checker:containerd %v", ipList)
+func resolveContainerdCheckerOptions(cluster *v2.Cluster, opts ContainerdCheckerOptions) ContainerdCheckerOptions {
+	resolved := opts
+	if strings.TrimSpace(resolved.PodSubnet) == "" {
+		resolved.PodSubnet = DefaultPodSubnet
+	}
+	if strings.TrimSpace(resolved.ServiceSubnet) == "" {
+		resolved.ServiceSubnet = DefaultServiceSubnet
+	}
+	if strings.TrimSpace(resolved.CRIEndpoint) == "" && cluster != nil {
+		resolved.CRIEndpoint = cluster.GetCRIEndpoint()
+	}
+	if strings.TrimSpace(resolved.CRIEndpoint) == "" {
+		resolved.CRIEndpoint = DefaultIsolatedCRISocket
+	}
+	resolved.CRIEndpoint = strings.TrimPrefix(strings.TrimSpace(resolved.CRIEndpoint), "unix://")
+
+	if strings.TrimSpace(resolved.RegistryPort) == "" && cluster != nil {
+		specEnv := maps.FromSlice(cluster.Spec.Env)
+		if p := strings.TrimSpace(specEnv["registryPort"]); p != "" {
+			resolved.RegistryPort = p
+		} else if root := cluster.GetRootfsImage(); root != nil {
+			if p := strings.TrimSpace(root.Env["registryPort"]); p != "" {
+				resolved.RegistryPort = p
+			}
+		}
+	}
+	if strings.TrimSpace(resolved.RegistryPort) == "" {
+		resolved.RegistryPort = strconv.Itoa(DefaultRegistryPort)
+	}
+	if len(resolved.MasterIPs) == 0 && cluster != nil {
+		resolved.MasterIPs = cluster.GetMasterIPAndPortList()
+	}
+	if len(resolved.RegistryIPs) == 0 && cluster != nil {
+		resolved.RegistryIPs = cluster.GetRegistryIPAndPortList()
+	}
+	return resolved
+}
+
+func shellSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func checkIsolatedHostConflicts(s exec.Interface, ipList []string, opts ContainerdCheckerOptions) error {
+	logger.Info("checker:isolated-runtime %v", ipList)
+	registryPort, err := parsePortOption(opts.RegistryPort)
+	if err != nil {
+		return fmt.Errorf("invalid registryPort %q: %w", opts.RegistryPort, err)
+	}
+	podPrefixes, err := parseCIDRList(opts.PodSubnet)
+	if err != nil {
+		return fmt.Errorf("invalid cluster podSubnet %q: %w", opts.PodSubnet, err)
+	}
+	servicePrefixes, err := parseCIDRList(opts.ServiceSubnet)
+	if err != nil {
+		return fmt.Errorf("invalid cluster serviceSubnet %q: %w", opts.ServiceSubnet, err)
+	}
+
 	for _, ip := range ipList {
-		_, err := s.CmdToString(ip, "containerd --version", "")
-		if err == nil {
-			return fmt.Errorf("containerd is installed on %s please uninstall it first", ip)
+		if err := checkHostResidue(s, ip, opts.CRIEndpoint); err != nil {
+			return err
+		}
+		isMaster := slices.Contains(opts.MasterIPs, ip)
+		isRegistry := slices.Contains(opts.RegistryIPs, ip)
+		if err := checkHostPorts(s, ip, isMaster, isRegistry, registryPort); err != nil {
+			return err
+		}
+		if err := checkHostCIDROverlap(s, ip, podPrefixes, servicePrefixes); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func buildResidueCheckCmd(criSocket string) string {
+	quotedSock := shellSingleQuote(criSocket)
+	return fmt.Sprintf(`cri_sock=%s
+if command -v systemctl >/dev/null 2>&1; then
+  state=$(systemctl is-active sealos-containerd.service 2>/dev/null || true)
+  if [ "$state" = "active" ] || [ "$state" = "activating" ] || [ "$state" = "reloading" ]; then echo "SERVICE_ACTIVE:sealos-containerd.service"; fi
+  kstate=$(systemctl is-active kubelet.service 2>/dev/null || true)
+  if [ "$kstate" = "active" ] || [ "$kstate" = "activating" ] || [ "$kstate" = "reloading" ]; then echo "SERVICE_ACTIVE:kubelet.service"; fi
+fi
+if [ -e /etc/systemd/system/sealos-containerd.service ] || [ -L /etc/systemd/system/sealos-containerd.service ]; then echo "UNIT_EXISTS:/etc/systemd/system/sealos-containerd.service"; fi
+if [ -e "$cri_sock" ] || [ -S "$cri_sock" ] || [ -L "$cri_sock" ]; then echo "SOCKET_EXISTS:$cri_sock"; fi
+if [ -e /etc/kubernetes/admin.conf ] || [ -L /etc/kubernetes/admin.conf ]; then echo "FILE_EXISTS:/etc/kubernetes/admin.conf"; fi
+if [ -e /etc/kubernetes/kubelet.conf ] || [ -L /etc/kubernetes/kubelet.conf ]; then echo "FILE_EXISTS:/etc/kubernetes/kubelet.conf"; fi
+true`, quotedSock)
+}
+
+func checkHostResidue(s exec.Interface, ip, criSocket string) error {
+	out, err := s.Cmd(ip, buildResidueCheckCmd(criSocket))
+	if err != nil {
+		return fmt.Errorf("failed to check isolated runtime and Kubernetes residue on %s: %w", ip, err)
+	}
+	var findings []string
+	for _, line := range strings.Split(string(out), "\n") {
+		line = strings.TrimSpace(line)
+		if line != "" {
+			findings = append(findings, line)
+		}
+	}
+	if len(findings) > 0 {
+		return fmt.Errorf(
+			"isolated runtime or existing Kubernetes residue detected on %s (%s); run 'sealos reset' or clean up the residual services/files before retrying",
+			ip,
+			strings.Join(findings, ", "),
+		)
+	}
+	return nil
+}
+
+const listenPortsCheckCmd = `if command -v ss >/dev/null 2>&1; then ss -Htanl 2>/dev/null; elif command -v lsof >/dev/null 2>&1; then lsof -nP -iTCP -sTCP:LISTEN 2>/dev/null; fi; true`
+
+func parsePortOption(raw string) (int, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return DefaultRegistryPort, nil
+	}
+	p, err := strconv.Atoi(raw)
+	if err != nil || p < 1 || p > 65535 {
+		return 0, fmt.Errorf("port must be an integer between 1 and 65535")
+	}
+	return p, nil
+}
+
+func extractPortFromAddr(addr string) (int, bool) {
+	addr = strings.TrimSpace(addr)
+	idx := strings.LastIndex(addr, ":")
+	if idx < 0 || idx+1 >= len(addr) {
+		return 0, false
+	}
+	p, err := strconv.Atoi(addr[idx+1:])
+	if err != nil || p < 1 || p > 65535 {
+		return 0, false
+	}
+	return p, true
+}
+
+func parseListeningTCPPorts(output string) map[int]string {
+	ports := make(map[int]string)
+	for _, line := range strings.Split(output, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			continue
+		}
+		// ss -Htanl format: LISTEN 0 4096 0.0.0.0:6443 0.0.0.0:*
+		if strings.EqualFold(fields[0], "LISTEN") && len(fields) >= 4 {
+			if p, ok := extractPortFromAddr(fields[3]); ok {
+				ports[p] = fields[3]
+			}
+			continue
+		}
+		// lsof -nP -iTCP -sTCP:LISTEN format: <cmd> <pid> <user> <fd> <type> <dev> <size> TCP *:5000 (LISTEN)
+		for i, f := range fields {
+			if f == "(LISTEN)" && i > 0 {
+				if p, ok := extractPortFromAddr(fields[i-1]); ok {
+					ports[p] = fields[i-1]
+				}
+			}
+		}
+	}
+	return ports
+}
+
+func checkHostPorts(s exec.Interface, ip string, isMaster, isRegistry bool, registryPort int) error {
+	out, err := s.Cmd(ip, listenPortsCheckCmd)
+	if err != nil {
+		return fmt.Errorf("failed to check listening ports on %s: %w", ip, err)
+	}
+	occupied := parseListeningTCPPorts(string(out))
+
+	requiredPorts := make([]int, 0, 24)
+	if isMaster {
+		requiredPorts = append(requiredPorts, 6443, 2379, 2380)
+	}
+	for p := 10248; p <= 10259; p++ {
+		requiredPorts = append(requiredPorts, p)
+	}
+	for p := 5050; p <= 5054; p++ {
+		requiredPorts = append(requiredPorts, p)
+	}
+
+	var conflicts []string
+	for _, p := range requiredPorts {
+		if addr, busy := occupied[p]; busy {
+			conflicts = append(conflicts, fmt.Sprintf("%d (%s)", p, addr))
+		}
+	}
+	if len(conflicts) > 0 {
+		return fmt.Errorf(
+			"required Kubernetes port(s) already occupied on %s: %s; stop the conflicting service(s) and retry",
+			ip,
+			strings.Join(conflicts, ", "),
+		)
+	}
+
+	if isRegistry && registryPort > 0 {
+		if addr, busy := occupied[registryPort]; busy {
+			return fmt.Errorf(
+				"offline registry port %d (%s) is already occupied on %s; stop the conflicting service or pass --env registryPort=<port> to use another port",
+				registryPort,
+				addr,
+				ip,
+			)
+		}
+	}
+	return nil
+}
+
+const hostNetworkCIDRsCmd = `ip -o -4 route show 2>/dev/null; ip -o -6 route show 2>/dev/null; ip -o -4 addr show 2>/dev/null; ip -o -6 addr show 2>/dev/null; true`
+
+type hostNetworkCIDR struct {
+	Prefix netip.Prefix
+	Source string
+}
+
+func parseCIDRList(raw string) ([]netip.Prefix, error) {
+	var prefixes []netip.Prefix
+	for _, part := range strings.Split(raw, ",") {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		p, err := netip.ParsePrefix(part)
+		if err != nil {
+			return nil, err
+		}
+		prefixes = append(prefixes, p.Masked())
+	}
+	return prefixes, nil
+}
+
+func parseHostNetworkCIDRs(output string) []hostNetworkCIDR {
+	var result []hostNetworkCIDR
+	seen := make(map[string]struct{})
+	addCIDR := func(p netip.Prefix, source string) {
+		p = p.Masked()
+		if p.Bits() == 0 {
+			return
+		}
+		key := p.String() + "|" + source
+		if _, exists := seen[key]; exists {
+			return
+		}
+		seen[key] = struct{}{}
+		result = append(result, hostNetworkCIDR{Prefix: p, Source: source})
+	}
+
+	for _, line := range strings.Split(output, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			continue
+		}
+		// ip -o addr show format: "3: docker0 inet 172.17.0.1/16 brd ..."
+		if strings.HasSuffix(fields[0], ":") && len(fields) >= 4 && (fields[2] == "inet" || fields[2] == "inet6") {
+			ifname := fields[1]
+			if p, err := netip.ParsePrefix(fields[3]); err == nil {
+				addCIDR(p, "interface "+ifname)
+			}
+			continue
+		}
+
+		// ip -o route show format: "<dest> [via ...] dev <ifname> ..."
+		dest := fields[0]
+		switch dest {
+		case "default", "unreachable", "blackhole", "prohibit", "throw", "multicast", "anycast", "local", "broadcast":
+			continue
+		}
+		var prefix netip.Prefix
+		if strings.Contains(dest, "/") {
+			p, err := netip.ParsePrefix(dest)
+			if err != nil {
+				continue
+			}
+			prefix = p
+		} else if addr, err := netip.ParseAddr(dest); err == nil {
+			prefix = netip.PrefixFrom(addr, addr.BitLen())
+		} else {
+			continue
+		}
+		source := "route"
+		for i := 1; i+1 < len(fields); i++ {
+			if fields[i] == "dev" {
+				source = "route dev " + fields[i+1]
+				break
+			}
+		}
+		addCIDR(prefix, source)
+	}
+	return result
+}
+
+func checkHostCIDROverlap(s exec.Interface, ip string, podPrefixes, servicePrefixes []netip.Prefix) error {
+	if len(podPrefixes) == 0 && len(servicePrefixes) == 0 {
+		return nil
+	}
+	out, err := s.Cmd(ip, hostNetworkCIDRsCmd)
+	if err != nil {
+		return fmt.Errorf("failed to inspect host network routes/addresses on %s: %w", ip, err)
+	}
+	hostCIDRs := parseHostNetworkCIDRs(string(out))
+	for _, hc := range hostCIDRs {
+		for _, podCIDR := range podPrefixes {
+			if podCIDR.Overlaps(hc.Prefix) {
+				return fmt.Errorf(
+					"CIDR conflict on host %s: cluster podSubnet (%s) overlaps with host network %s (%s); adjust ClusterConfiguration.networking.podSubnet in Clusterfile (or reconfigure the conflicting host/Docker bridge subnet) and retry",
+					ip,
+					podCIDR.String(),
+					hc.Prefix.String(),
+					hc.Source,
+				)
+			}
+		}
+		for _, svcCIDR := range servicePrefixes {
+			if svcCIDR.Overlaps(hc.Prefix) {
+				return fmt.Errorf(
+					"CIDR conflict on host %s: cluster serviceSubnet (%s) overlaps with host network %s (%s); adjust ClusterConfiguration.networking.serviceSubnet in Clusterfile (or reconfigure the conflicting host/Docker bridge subnet) and retry",
+					ip,
+					svcCIDR.String(),
+					hc.Prefix.String(),
+					hc.Source,
+				)
+			}
 		}
 	}
 	return nil

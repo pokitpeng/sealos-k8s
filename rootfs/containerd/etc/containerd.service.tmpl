@@ -1,11 +1,12 @@
 [Unit]
-Description=containerd container runtime
+Description=sealos-containerd isolated container runtime
 Documentation=https://containerd.io
 After=network.target local-fs.target
 
 [Service]
+Environment="PATH={{ default "/opt/sealos-cri/bin" .SEALOS_SYS_CRI_BIN_DIR }}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 ExecStartPre=-/sbin/modprobe overlay
-ExecStart={{ default "/usr/bin" .BIN_DIR }}/containerd
+ExecStart={{ default "/opt/sealos-cri/bin" .SEALOS_SYS_CRI_BIN_DIR }}/containerd --config {{ default "/etc/sealos-containerd/config.toml" .SEALOS_SYS_CRI_CONFIG }}
 
 Type=notify
 Delegate=yes

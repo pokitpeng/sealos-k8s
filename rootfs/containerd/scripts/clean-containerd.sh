@@ -13,37 +13,60 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# Modified for sealos-k8s: idempotent cleanup for containerd 2.x.
+# Modified for sealos-k8s: non-destructive isolated cleanup for sealos-containerd only.
 
 cd "$(dirname "$0")" >/dev/null 2>&1 || exit 1
 source common.sh
-storage=${1:-/var/lib/containerd}
-readonly BIN_DIR=${BIN_DIR:-/usr/bin}
-systemctl stop containerd || true
-systemctl disable containerd || true
-rm -rf /etc/containerd
-rm -f /etc/systemd/system/containerd.service
+
+storage=${1:-${criData:-/var/lib/sealos-containerd}}
+readonly CRI_CONFIG=${SEALOS_SYS_CRI_CONFIG:-/etc/sealos-containerd/config.toml}
+readonly CRI_CONFIG_DIR=$(dirname "${CRI_CONFIG}")
+readonly CRI_SOCK_RAW=${SEALOS_SYS_CRI_ENDPOINT:-/run/sealos-containerd/containerd.sock}
+readonly CRI_SOCK=${CRI_SOCK_RAW#unix://}
+readonly CRI_STATE_DIR=$(dirname "${CRI_SOCK}")
+
+# Strictly clean ONLY isolated sealos-containerd resources; never touch host
+# containerd.service, Docker, /etc/containerd, /var/lib/containerd, /run/containerd,
+# /usr/bin/*, or /etc/crictl.yaml.
+systemctl stop sealos-containerd.service || true
+systemctl disable sealos-containerd.service || true
+rm -f /etc/systemd/system/sealos-containerd.service
 systemctl daemon-reload
-rm -rf "${storage}"
-rm -f /run/containerd/containerd.sock
-rm -rf /var/lib/nerdctl
 
-rm -f "${BIN_DIR}/containerd"
-rm -f "${BIN_DIR}/containerd-stress"
-rm -f "${BIN_DIR}/containerd-shim"
-rm -f "${BIN_DIR}/containerd-shim-runc-v1"
-rm -f "${BIN_DIR}/containerd-shim-runc-v2"
-rm -f "${BIN_DIR}/crictl"
-rm -f /etc/crictl.yaml
-rm -f "${BIN_DIR}/ctr"
-rm -f "${BIN_DIR}/ctd-decoder"
-rm -f "${BIN_DIR}/runc"
-rm -f "${BIN_DIR}/nerdctl"
-rm -f "${BIN_DIR}/crun"
-rm -f "${BIN_DIR}/crun_"
+case "${CRI_CONFIG_DIR}" in
+  ""|"/"|"/etc"|"/etc/containerd")
+    warn "Skip removing unsafe CRI config dir: ${CRI_CONFIG_DIR}"
+    ;;
+  *)
+    rm -rf "${CRI_CONFIG_DIR}"
+    ;;
+esac
+rm -rf /etc/sealos-containerd
 
-rm -rf /opt/containerd
-rm -f /etc/ld.so.conf.d/containerd.conf
-ldconfig || true
+case "${storage}" in
+  ""|"/"|"/var"|"/var/lib"|"/var/lib/containerd"|"/var/lib/docker")
+    warn "Skip removing unsafe CRI storage dir: ${storage}"
+    ;;
+  *)
+    rm -rf "${storage}"
+    ;;
+esac
 
-logger "clean containerd success"
+case "${CRI_STATE_DIR}" in
+  ""|"/"|"/run"|"/var/run"|"/run/containerd"|"/var/run/containerd")
+    warn "Skip removing unsafe CRI state dir: ${CRI_STATE_DIR}"
+    ;;
+  *)
+    rm -rf "${CRI_STATE_DIR}"
+    ;;
+esac
+rm -rf /run/sealos-containerd
+
+rm -rf /opt/sealos-cri
+
+if [ -f /etc/ld.so.conf.d/sealos-containerd.conf ]; then
+  rm -f /etc/ld.so.conf.d/sealos-containerd.conf
+  ldconfig || true
+fi
+
+logger "clean sealos-containerd success"

@@ -12,6 +12,10 @@ distributed under the License is distributed on an "AS IS" BASIS,
 WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
+
+Modified Notice (sealos-k8s, 2026-12-31):
+- Prefer isolated /opt/sealos-cri/bin/crictl and /etc/sealos-containerd/crictl.yaml
+  in CRICtlChecker without requiring modifications to host /etc/crictl.yaml.
 */
 
 package checker
@@ -71,7 +75,10 @@ func (n *CRICtlChecker) Check(cluster *v2.Cluster, phase string) error {
 		}
 	}()
 
-	criShimConfig := "/etc/crictl.yaml"
+	criShimConfig := "/etc/sealos-containerd/crictl.yaml"
+	if !fileutil.IsExist(criShimConfig) {
+		criShimConfig = "/etc/crictl.yaml"
+	}
 	if cfg, err := fileutil.ReadAll(criShimConfig); err != nil {
 		status.Error = fmt.Errorf("read crictl config error: %w", err).Error()
 	} else {
@@ -81,19 +88,27 @@ func (n *CRICtlChecker) Check(cluster *v2.Cluster, phase string) error {
 		status.Config["CRISocket"], _, _ = unstructured.NestedString(cfgMap, "runtime-endpoint")
 	}
 	execer := executils.New()
-	crictlPath, err := execer.LookPath("crictl")
-	if err != nil {
-		status.Error = fmt.Errorf("error looking for path of crictl: %w", err).Error()
-		return nil
+	crictlPath := "/opt/sealos-cri/bin/crictl"
+	if !fileutil.IsExist(crictlPath) {
+		var err error
+		crictlPath, err = execer.LookPath("crictl")
+		if err != nil {
+			status.Error = fmt.Errorf("error looking for path of crictl: %w", err).Error()
+			return nil
+		}
+	}
+	crictlCmd := crictlPath
+	if fileutil.IsExist(criShimConfig) && criShimConfig != "/etc/crictl.yaml" {
+		crictlCmd = fmt.Sprintf("%s --config %s", crictlPath, criShimConfig)
 	}
 
-	imageList, err := n.getCRICtlImageList(crictlPath)
+	imageList, err := n.getCRICtlImageList(crictlCmd)
 	if err != nil {
 		status.Error = fmt.Errorf("error list images of crictl: %w", err).Error()
 	}
 	status.ImageList = imageList
 
-	containerList, err := n.getCRICtlContainerList(crictlPath)
+	containerList, err := n.getCRICtlContainerList(crictlCmd)
 	if err != nil {
 		status.Error = fmt.Errorf("error ps container of crictl: %w", err).Error()
 	}
@@ -126,13 +141,13 @@ func (n *CRICtlChecker) Check(cluster *v2.Cluster, phase string) error {
 	root := constants.NewPathResolver(cluster.Name).RootFSPath()
 	regInfo := helpers.GetRegistryInfo(sshCtx, root, cluster.GetRegistryIPAndPort())
 
-	regStatus, err := n.getRegistryStatus(crictlPath, pauseImage, fmt.Sprintf("%s:%s", regInfo.Domain, regInfo.Port))
+	regStatus, err := n.getRegistryStatus(crictlCmd, pauseImage, fmt.Sprintf("%s:%s", regInfo.Domain, regInfo.Port))
 	if err != nil {
 		status.Error = fmt.Errorf("pull registry image error: %w", err).Error()
 	}
 	status.RegistryPullStatus = regStatus
 
-	shimStatus, err := n.getRegistryStatus(crictlPath, pauseImage, "k8s.gcr.io")
+	shimStatus, err := n.getRegistryStatus(crictlCmd, pauseImage, "k8s.gcr.io")
 	if err != nil {
 		status.Error = fmt.Errorf("pull shim image error: %w", err).Error()
 	}

@@ -12,6 +12,10 @@ distributed under the License is distributed on an "AS IS" BASIS,
 WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
+
+Modified Notice (sealos-k8s, 2026-12-31):
+- Added CGroupWithCRI and SocketWithCRI on Remote to explicitly pass
+  --socket-path and --config flags to remote sealctl cri commands.
 */
 
 package ssh
@@ -20,6 +24,7 @@ package ssh
 import (
 	"fmt"
 	"strconv"
+	"strings"
 
 	"github.com/labring/sealos/pkg/utils/initsystem"
 
@@ -108,12 +113,35 @@ func (s *Remote) Token(ip, config, certificateKey string) (string, error) {
 	return s.outputRemoteUtilSubcommand(ip, fmt.Sprintf(tokenCommandFmt, config, certificateKey))
 }
 
+func shellQuote(arg string) string {
+	return "'" + strings.ReplaceAll(arg, "'", `'\''`) + "'"
+}
+
 func (s *Remote) CGroup(ip string) (string, error) {
-	return s.outputRemoteUtilSubcommand(ip, cGroupCommandFmt)
+	return s.CGroupWithCRI(ip, "", "")
+}
+
+func (s *Remote) CGroupWithCRI(ip, socketPath, configPath string) (string, error) {
+	cmd := cGroupCommandFmt
+	if socketPath = strings.TrimSpace(socketPath); socketPath != "" {
+		cmd = fmt.Sprintf("%s --socket-path %s", cmd, shellQuote(socketPath))
+	}
+	if configPath = strings.TrimSpace(configPath); configPath != "" {
+		cmd = fmt.Sprintf("%s --config %s", cmd, shellQuote(configPath))
+	}
+	return s.outputRemoteUtilSubcommand(ip, cmd)
 }
 
 func (s *Remote) Socket(ip string) (string, error) {
-	return s.outputRemoteUtilSubcommand(ip, socketCommandFmt)
+	return s.SocketWithCRI(ip, "")
+}
+
+func (s *Remote) SocketWithCRI(ip, socketPath string) (string, error) {
+	cmd := socketCommandFmt
+	if socketPath = strings.TrimSpace(socketPath); socketPath != "" {
+		cmd = fmt.Sprintf("%s --socket-path %s", cmd, shellQuote(socketPath))
+	}
+	return s.outputRemoteUtilSubcommand(ip, cmd)
 }
 
 func (s *Remote) Cert(ip string, altNames []string, nodeIP, nodeName, serviceCIRD, DNSDomain string) error {

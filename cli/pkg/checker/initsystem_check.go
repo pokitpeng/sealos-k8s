@@ -12,6 +12,9 @@ distributed under the License is distributed on an "AS IS" BASIS,
 WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 See the License for the specific language governing permissions and
 limitations under the License.
+
+Modified Notice (sealos-k8s, 2026-12-31):
+- Include isolated sealos-containerd service in InitSystemChecker output.
 */
 
 package checker
@@ -58,7 +61,7 @@ func (n *InitSystemChecker) Check(_ *v2.Cluster, phase string) error {
 		return nil
 	}
 
-	serviceNames := []string{"kubelet", "containerd", "cri-docker", "docker", "registry", "image-cri-shim"}
+	serviceNames := []string{"kubelet", "sealos-containerd", "containerd", "cri-docker", "docker", "registry", "image-cri-shim"}
 	status.ServiceList = make([]systemStatus, 0)
 	for _, sn := range serviceNames {
 		status.ServiceList = append(status.ServiceList, systemStatus{

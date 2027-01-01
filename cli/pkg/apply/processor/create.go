@@ -11,6 +11,11 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// Modified Notice (sealos-k8s, 2026-12-31):
+// - Added mixed-arch node detection and multi-arch AppImage/rootfs handling.
+// - Passed cluster networking/registry context to ContainerdChecker for
+//   isolated runtime preflight conflict and CIDR overlap checks.
 
 package processor
 
@@ -30,6 +35,7 @@ import (
 	"github.com/labring/sealos/pkg/guest"
 	"github.com/labring/sealos/pkg/runtime"
 	"github.com/labring/sealos/pkg/runtime/factory"
+	kubetypes "github.com/labring/sealos/pkg/runtime/kubernetes/types"
 	v2 "github.com/labring/sealos/pkg/types/v1beta1"
 	"github.com/labring/sealos/pkg/utils/logger"
 	"github.com/labring/sealos/pkg/utils/maps"
@@ -85,13 +91,39 @@ func (c *CreateProcessor) GetPipeLine() ([]func(cluster *v2.Cluster) error, erro
 	return todoList, nil
 }
 
+func buildContainerdCheckerOptions(
+	cluster *v2.Cluster,
+	cf clusterfile.Interface,
+	extraEnvs map[string]string,
+	extraMasters []string,
+) checker.ContainerdCheckerOptions {
+	opts := checker.ContainerdCheckerOptions{
+		MasterIPs:   uniqueHostList(cluster.GetMasterIPAndPortList(), extraMasters),
+		RegistryIPs: cluster.GetRegistryIPAndPortList(),
+		CRIEndpoint: cluster.GetCRIEndpoint(),
+	}
+	if extraEnvs != nil {
+		if port := extraEnvs["registryPort"]; port != "" {
+			opts.RegistryPort = port
+		}
+	}
+	if cf != nil {
+		if rtCfg, ok := cf.GetRuntimeConfig().(*kubetypes.KubeadmConfig); ok && rtCfg != nil {
+			opts.PodSubnet = rtCfg.ClusterConfiguration.Networking.PodSubnet
+			opts.ServiceSubnet = rtCfg.ClusterConfiguration.Networking.ServiceSubnet
+		}
+	}
+	return opts
+}
+
 func (c *CreateProcessor) Check(cluster *v2.Cluster) error {
 	logger.Info("Executing pipeline Check in CreateProcessor.")
 	var ips []string
 	// the order doesn't matter
 	ips = append(ips, cluster.GetMasterIPAndPortList()...)
 	ips = append(ips, cluster.GetNodeIPAndPortList()...)
-	return NewCheckError(checker.RunCheckList([]checker.Interface{checker.NewIPsHostChecker(ips), checker.NewContainerdChecker(ips)}, cluster, checker.PhasePre))
+	opts := buildContainerdCheckerOptions(cluster, c.ClusterFile, c.ExtraEnvs, nil)
+	return NewCheckError(checker.RunCheckList([]checker.Interface{checker.NewIPsHostChecker(ips), checker.NewContainerdCheckerWithOptions(ips, opts)}, cluster, checker.PhasePre))
 }
 
 func (c *CreateProcessor) PreProcess(cluster *v2.Cluster) error {

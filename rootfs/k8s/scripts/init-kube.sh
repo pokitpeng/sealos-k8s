@@ -13,12 +13,18 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# Modified for sealos-k8s: idempotent /etc/sysctl.d drop-in and K8s v1.34+ compatibility.
+# Modified for sealos-k8s: idempotent /etc/sysctl.d drop-in, non-destructive firewall handling,
+# isolated /opt/sealos-cri/bin/crictl usage, and K8s v1.34+ compatibility.
 
 set -euo pipefail
 
 cd "$(dirname "$0")" >/dev/null 2>&1 || exit 1
 readonly BIN_DIR=${BIN_DIR:-/usr/bin}
+readonly CRI_BIN_DIR=${SEALOS_SYS_CRI_BIN_DIR:-/opt/sealos-cri/bin}
+readonly CRI_SOCK_RAW=${SEALOS_SYS_CRI_ENDPOINT:-/run/sealos-containerd/containerd.sock}
+readonly CRI_ENDPOINT="unix://${CRI_SOCK_RAW#unix://}"
+readonly SHIM_SOCK_RAW=${SEALOS_SYS_IMAGE_ENDPOINT:-/var/run/image-cri-shim.sock}
+readonly IMAGE_ENDPOINT="unix://${SHIM_SOCK_RAW#unix://}"
 
 # localhost for hosts
 grep -qE '127\.0\.0\.1[[:space:]].*localhost' /etc/hosts || echo "127.0.0.1 localhost" >>/etc/hosts
@@ -28,7 +34,6 @@ install -m 0755 ../scripts/kubelet-pre-start.sh "${BIN_DIR}/kubelet-pre-start.sh
 install -m 0755 ../scripts/kubelet-post-stop.sh "${BIN_DIR}/kubelet-post-stop.sh"
 
 source common.sh
-disable_firewalld
 
 # Write sysctl drop-in (idempotent and compatible with distros without /etc/sysctl.conf)
 mkdir -p /etc/sysctl.d
@@ -47,14 +52,23 @@ fi
 
 for bin_file in ../bin/*; do
   if [ -f "${bin_file}" ]; then
-    install -m 0755 "${bin_file}" "${BIN_DIR}/$(basename "${bin_file}")"
+    bin_name="$(basename "${bin_file}")"
+    # Never install crictl into host BIN_DIR (/usr/bin); it is installed isolated in CRI_BIN_DIR.
+    if [ "${bin_name}" = "crictl" ]; then
+      continue
+    fi
+    install -m 0755 "${bin_file}" "${BIN_DIR}/${bin_name}"
   fi
 done
 
-# Pull pause image after image-cri-shim is running
+# Pull pause image after image-cri-shim is running using the isolated crictl & endpoints
 if [ -n "${registryDomain:-}" ] && [ -n "${registryPort:-}" ] && [ -n "${sandboxImage:-}" ]; then
+  crictl_bin="${CRI_BIN_DIR}/crictl"
+  if [ ! -x "${crictl_bin}" ]; then
+    crictl_bin="crictl"
+  fi
   logger "pull pause image ${registryDomain}:${registryPort}/${sandboxImage}"
-  crictl pull "${registryDomain}:${registryPort}/${sandboxImage}"
+  "${crictl_bin}" --runtime-endpoint "${CRI_ENDPOINT}" --image-endpoint "${IMAGE_ENDPOINT}" pull "${registryDomain}:${registryPort}/${sandboxImage}"
 fi
 
 mkdir -p /etc/systemd/system

@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# Modified for sealos-k8s: clean /etc/sysctl.d/sealos-k8s.conf and idempotent systemd cleanup.
+# Modified for sealos-k8s: clean /etc/sysctl.d/sealos-k8s.conf, preserve host conntrack, and idempotent systemd cleanup.
 
 cd "$(dirname "$0")" >/dev/null 2>&1 || exit 1
 source common.sh
@@ -22,7 +22,6 @@ systemctl stop kubelet || true
 systemctl disable kubelet || true
 systemctl daemon-reload
 
-rm -f "${BIN_DIR}/conntrack"
 rm -f "${BIN_DIR}/kubelet-pre-start.sh"
 rm -f "${BIN_DIR}/kubelet-post-stop.sh"
 rm -f "${BIN_DIR}/kubeadm"

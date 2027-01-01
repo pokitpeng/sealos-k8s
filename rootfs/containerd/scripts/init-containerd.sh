@@ -13,7 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# Modified for sealos-k8s: containerd 2.x static binaries + runc + certs.d Basic Auth.
+# Modified for sealos-k8s: isolated sealos-containerd 2.x static binaries + runc + certs.d Basic Auth.
 
 set -euo pipefail
 
@@ -22,7 +22,12 @@ source common.sh
 
 registry_domain=${1:-${registryDomain:-sealos.hub}}
 registry_port=${2:-${registryPort:-5000}}
-readonly BIN_DIR=${BIN_DIR:-/usr/bin}
+readonly CRI_BIN_DIR=${SEALOS_SYS_CRI_BIN_DIR:-/opt/sealos-cri/bin}
+readonly CRI_CONFIG=${SEALOS_SYS_CRI_CONFIG:-/etc/sealos-containerd/config.toml}
+readonly CRI_CONFIG_DIR=$(dirname "${CRI_CONFIG}")
+readonly CRI_SOCK_RAW=${SEALOS_SYS_CRI_ENDPOINT:-/run/sealos-containerd/containerd.sock}
+readonly CRI_SOCK=${CRI_SOCK_RAW#unix://}
+readonly CRI_SERVICE="sealos-containerd.service"
 
 if [ ! -f /sys/fs/cgroup/cgroup.controllers ]; then
   warn "Host does not appear to be running cgroup v2 (/sys/fs/cgroup/cgroup.controllers not found); Kubernetes v1.35+ requires cgroup v2."
@@ -30,14 +35,14 @@ fi
 
 # Optional legacy libseccomp support (not required for containerd-static + static runc)
 if [ -f ../cri/libseccomp.tar.gz ]; then
-  mkdir -p /opt/containerd
-  tar -zxf ../cri/libseccomp.tar.gz -C /opt/containerd
-  echo "/opt/containerd/lib" >/etc/ld.so.conf.d/containerd.conf
+  mkdir -p /opt/sealos-cri
+  tar -zxf ../cri/libseccomp.tar.gz -C /opt/sealos-cri
+  echo "/opt/sealos-cri/lib" >/etc/ld.so.conf.d/sealos-containerd.conf
   ldconfig
 fi
 
-mkdir -p /etc/containerd/certs.d "${BIN_DIR}"
-cp ../etc/containerd.service /etc/systemd/system/
+mkdir -p "${CRI_CONFIG_DIR}/certs.d" "${CRI_BIN_DIR}" /etc/systemd/system
+cp ../etc/containerd.service "/etc/systemd/system/${CRI_SERVICE}"
 
 tmp_extract_dir=""
 tmp_hosts=""
@@ -54,16 +59,16 @@ trap cleanup EXIT
 install_tar_binaries() {
   local archive="$1"
   local strip_components="$2"
-  tmp_extract_dir="$(mktemp -d -t containerd-extract.XXXXXX)"
+  tmp_extract_dir="$(mktemp -d -t sealos-containerd-extract.XXXXXX)"
   tar -zxf "${archive}" --strip-components="${strip_components}" -C "${tmp_extract_dir}"
   while IFS= read -r -d '' bin_file; do
-    install -m 0755 "${bin_file}" "${BIN_DIR}/$(basename "${bin_file}")"
+    install -m 0755 "${bin_file}" "${CRI_BIN_DIR}/$(basename "${bin_file}")"
   done < <(find "${tmp_extract_dir}" -type f -print0)
   rm -rf "${tmp_extract_dir}"
   tmp_extract_dir=""
 }
 
-# Install containerd 2.x binaries atomically via temp extraction + install(1) to avoid ETXTBSY
+# Install containerd 2.x binaries atomically into isolated /opt/sealos-cri/bin without touching /usr/bin
 if [ -f ../cri/containerd-static.tar.gz ]; then
   install_tar_binaries ../cri/containerd-static.tar.gz 1
 elif [ -f ../cri/cri-containerd.tar.gz ]; then
@@ -72,22 +77,22 @@ else
   error "No containerd archive found under ../cri/ (expected containerd-static.tar.gz)"
 fi
 
-# Install static runc binary
+# Install static runc binary into isolated /opt/sealos-cri/bin
 if [ -f ../cri/runc ]; then
-  install -m 0755 ../cri/runc "${BIN_DIR}/runc"
+  install -m 0755 ../cri/runc "${CRI_BIN_DIR}/runc"
 fi
 
-# Install crictl early if bundled so CRI checks work immediately after containerd starts
-if [ -f ../bin/crictl ]; then
-  install -m 0755 ../bin/crictl "${BIN_DIR}/crictl"
-elif [ -f ../cri/crictl ]; then
-  install -m 0755 ../cri/crictl "${BIN_DIR}/crictl"
+# Install crictl into isolated /opt/sealos-cri/bin so CRI checks work immediately after sealos-containerd starts
+if [ -f ../cri/crictl ]; then
+  install -m 0755 ../cri/crictl "${CRI_BIN_DIR}/crictl"
+elif [ -f ../bin/crictl ]; then
+  install -m 0755 ../bin/crictl "${CRI_BIN_DIR}/crictl"
 fi
 
-cp ../etc/config.toml /etc/containerd/config.toml
+cp ../etc/config.toml "${CRI_CONFIG}"
 
 # Configure certs.d hosts.toml for private offline registry (with optional Basic Auth)
-certs_dir="/etc/containerd/certs.d/${registry_domain}:${registry_port}"
+certs_dir="${CRI_CONFIG_DIR}/certs.d/${registry_domain}:${registry_port}"
 hosts_file="${certs_dir}/hosts.toml"
 mkdir -p "${certs_dir}"
 
@@ -136,14 +141,25 @@ fi
 # Derive final permissions and log message from actual hosts.toml content
 if grep -qE 'authorization[[:space:]]*=' "${hosts_file}" 2>/dev/null; then
   chmod 0600 "${hosts_file}"
-  logger "configured containerd certs.d hosts.toml with registry authentication for ${registry_domain}:${registry_port}"
+  logger "configured sealos-containerd certs.d hosts.toml with registry authentication for ${registry_domain}:${registry_port}"
 else
   chmod 0644 "${hosts_file}"
-  logger "configured containerd certs.d hosts.toml without authentication for ${registry_domain}:${registry_port}"
+  logger "configured sealos-containerd certs.d hosts.toml without authentication for ${registry_domain}:${registry_port}"
 fi
 
-systemctl enable containerd.service
+systemctl enable "${CRI_SERVICE}"
 systemctl daemon-reload
-systemctl restart containerd.service
-check_status containerd
-logger "init containerd success"
+systemctl restart "${CRI_SERVICE}"
+check_status "${CRI_SERVICE}"
+
+for _ in $(seq 1 20); do
+  if [ -S "${CRI_SOCK}" ]; then
+    break
+  fi
+  sleep 0.5
+done
+if [ ! -S "${CRI_SOCK}" ]; then
+  warn "sealos-containerd socket ${CRI_SOCK} not ready after 10s"
+fi
+
+logger "init sealos-containerd success"

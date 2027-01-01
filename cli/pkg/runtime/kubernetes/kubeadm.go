@@ -11,6 +11,12 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// Modified Notice (sealos-k8s, 2026-12-31):
+// - Updated getCRISocket and getCGroupDriver to honor SEALOS_SYS_CRI_ENDPOINT
+//   and SEALOS_SYS_CRI_CONFIG from cluster rootfs env and explicitly pass
+//   --socket-path and --config to sealctl cri commands.
+// - Added isolated crictl/PATH helper methods for kubeadm and crictl invocations.
 
 package kubernetes
 
@@ -19,6 +25,7 @@ import (
 	"fmt"
 	"path"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/Masterminds/semver/v3"
@@ -91,8 +98,15 @@ func gte(v1, v2 *semver.Version) bool {
 	return v1.Equal(v2) || v1.GreaterThan(v2)
 }
 
-func (k *KubeadmRuntime) getCGroupDriver(node string) (string, error) {
-	driver, err := k.remoteUtil.CGroup(node)
+func (k *KubeadmRuntime) getCGroupDriver(node, criSocket string) (string, error) {
+	var criConfig string
+	if k.cluster != nil {
+		if criSocket == "" {
+			criSocket = k.cluster.GetCRIEndpoint()
+		}
+		criConfig = k.cluster.GetCRIConfig()
+	}
+	driver, err := k.remoteUtil.CGroupWithCRI(node, criSocket, criConfig)
 	if err != nil {
 		return "", err
 	}
@@ -444,6 +458,12 @@ func (k *KubeadmRuntime) getEtcdDataDir() string {
 }
 
 func (k *KubeadmRuntime) getCRISocket(node string) (string, error) {
+	if k.cluster != nil {
+		if ep := k.cluster.GetCRIEndpoint(); ep != "" {
+			logger.Debug("using configured cri socket [%s] for node [%s]", ep, node)
+			return ep, nil
+		}
+	}
 	criSocket, err := k.remoteUtil.Socket(node)
 	if err != nil {
 		return "", err
@@ -452,8 +472,51 @@ func (k *KubeadmRuntime) getCRISocket(node string) (string, error) {
 	return criSocket, nil
 }
 
+// crictlCommandPrefix returns the crictl invocation prefix targeting the
+// cluster's isolated CRI runtime when SEALOS_SYS_CRI_ENDPOINT or
+// SEALOS_SYS_CRI_BIN_DIR is configured, preserving bare "crictl" for legacy
+// clusters without isolated CRI environment variables.
+func (k *KubeadmRuntime) crictlCommandPrefix(includeImageEndpoint bool) string {
+	if k.cluster == nil {
+		return "crictl"
+	}
+	binDir := k.cluster.GetCRIBinDir()
+	criEndpoint := k.cluster.GetCRIEndpoint()
+	if binDir == "" && criEndpoint == "" {
+		return "crictl"
+	}
+	crictlBin := "crictl"
+	if binDir != "" {
+		crictlBin = path.Join(binDir, "crictl")
+	}
+	parts := []string{crictlBin}
+	if criEndpoint != "" {
+		parts = append(parts, "--runtime-endpoint", "unix://"+criEndpoint)
+	}
+	if includeImageEndpoint {
+		if imgEndpoint := strings.TrimPrefix(strings.TrimSpace(k.cluster.GetImageEndpoint()), "unix://"); imgEndpoint != "" {
+			parts = append(parts, "--image-endpoint", "unix://"+imgEndpoint)
+		}
+	}
+	return strings.Join(parts, " ")
+}
+
+// withCRIBinPath prepends SEALOS_SYS_CRI_BIN_DIR to PATH for remote kubeadm
+// commands so kubeadm preflight/reset locates the isolated crictl binary.
+func (k *KubeadmRuntime) withCRIBinPath(cmd string) string {
+	if k.cluster == nil {
+		return cmd
+	}
+	binDir := k.cluster.GetCRIBinDir()
+	if binDir == "" {
+		return cmd
+	}
+	return fmt.Sprintf("PATH=%s:$PATH %s", shellArgument(binDir), cmd)
+}
+
 //nolint:all
 func (k *KubeadmRuntime) setCRISocket(criSocket string) {
+	criSocket = strings.TrimPrefix(strings.TrimSpace(criSocket), "unix://")
 	if k.kubeadmConfig.JoinConfiguration.NodeRegistration.CRISocket == "" {
 		k.kubeadmConfig.JoinConfiguration.NodeRegistration.CRISocket = fmt.Sprintf(
 			"unix://%s",
@@ -587,7 +650,7 @@ func (k *KubeadmRuntime) setCGroupDriverAndSocket(node string) error {
 	logger.Debug("node: %s , criSocket: %s", node, criSocket)
 	k.setCRISocket(criSocket)
 	k.setImageSocket()
-	cGroupDriver, err := k.getCGroupDriver(node)
+	cGroupDriver, err := k.getCGroupDriver(node, criSocket)
 	if err != nil {
 		return err
 	}

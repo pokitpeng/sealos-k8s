@@ -6,7 +6,7 @@
 
 ## 核心特性
 
-- **现代 Kubernetes 与运行时栈**：聚焦 Kubernetes `v1.34` ~ `v1.36`，统一采用 `containerd 2.x`（`version = 3`）+ `cgroup v2`，不再背负 Docker/CRI-Dockerd 历史包袱。
+- **现代 Kubernetes 与非侵入式隔离运行时栈**：聚焦 Kubernetes `v1.34` ~ `v1.36`，默认采用**五独立隔离**的 `sealos-containerd` 2.x（`version = 3`）+ `cgroup v2`，与宿主机存量 Docker / 系统 `containerd.service` 零冲突共存，支持精准冲突预检、防火墙仅预检提醒与无损 `sealos reset`。
 - **独立 SemVer CLI**：基于 `labring/sealos@v5.2.0` 生命周期源码（`cli/`）独立发布标准 SemVer（当前 **`v0.1.0-rc.3`**），包内 4 个二进制保留 `sealos` / `sealctl` / `image-cri-shim` / `lvscare` 原名以兼容现有脚本。
 - **单集群 `amd64 + arm64` 混部与多架构 `AppImage`**：原生支持跨架构交付、异构节点扩缩容，以及多架构集群镜像与 `AppImage` 自动按 digest 拉取并在 `sealos.hub:5000` 合并为标准 Manifest List。
 - **内置 kubelet NUMA TopologyManager 基线**：默认开启 `best-effort` + `container` + `prefer-closest-numa-nodes: "true"`，优化多卡 GPU/RDMA 节点拓扑亲和性，单 NUMA 零副作用且自动兼容 `< v1.28.0`。
@@ -76,6 +76,7 @@ sealos run labring/calico:v3.27.4
 
 | 文档 | 内容简介 |
 | --- | --- |
+| [`docs/isolated-runtime.md`](./docs/isolated-runtime.md) | 默认五独立隔离 `sealos-containerd` 架构、宿主机 Docker 共存排障速查、防火墙/CIDR 建议与 GPU 机器共存指南 |
 | [`docs/mixed-arch.md`](./docs/mixed-arch.md) | 单集群 `amd64 + arm64` 混合架构部署、多架构 `AppImage` 自动合并与异构扩缩容完整指南 |
 | [`docs/numa-topology.md`](./docs/numa-topology.md) | 内置 kubelet NUMA TopologyManager 基线详解、`< v1.28.0` 自动兼容与 `Clusterfile` 覆盖方式 |
 | [`docs/build-and-ci.md`](./docs/build-and-ci.md) | CLI 压缩包与镜像标签规范、仓库目录结构、`scripts/` 构建脚本与 GitHub Actions 防覆盖流水线 |

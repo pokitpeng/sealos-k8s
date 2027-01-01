@@ -13,7 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# Modified for sealos-k8s: safe port checks without requiring bundled lsof and resilient firewalld handling.
+# Modified for sealos-k8s: safe port checks (ss -> lsof LISTEN fallback), socket/dir-aware path checks,
+# service residue checks, and warn-only firewall preflight notice (never stops/disables host firewall).
 
 timestamp() {
   date +"%Y-%m-%d %T"
@@ -100,26 +101,23 @@ get_distribution() {
   echo "$lsb_dist"
 }
 
-disable_firewalld() {
-  lsb_dist=$(get_distribution)
-  lsb_dist="$(echo "$lsb_dist" | tr '[:upper:]' '[:lower:]')"
-  case "$lsb_dist" in
-  ubuntu | deepin | debian | raspbian)
-    command -v ufw &>/dev/null && ufw disable || true
-    ;;
-  centos | rhel | ol | rocky | almalinux | sles | kylin | neokylin | openeuler)
-    if systemctl list-unit-files firewalld.service >/dev/null 2>&1; then
-      systemctl stop firewalld || true
-      systemctl disable firewalld || true
+check_firewall_warn() {
+  local registry_port="${1:-5000}"
+  local active_fw=""
+  if command_exists systemctl && systemctl is-active --quiet firewalld.service 2>/dev/null; then
+    active_fw="firewalld"
+  fi
+  if command_exists ufw && ufw status 2>/dev/null | grep -qiE '^Status:[[:space:]]*active'; then
+    if [ -n "${active_fw}" ]; then
+      active_fw="${active_fw}, ufw"
+    else
+      active_fw="ufw"
     fi
-    ;;
-  *)
-    if systemctl list-unit-files firewalld.service >/dev/null 2>&1; then
-      systemctl stop firewalld || true
-      systemctl disable firewalld || true
-    fi
-    ;;
-  esac
+  fi
+  if [ -n "${active_fw}" ]; then
+    warn "Active host firewall detected (${active_fw}). sealos-k8s will NOT automatically stop or disable it."
+    warn "Please ensure required Kubernetes ports are allowed: control-plane TCP 6443, 2379-2380, 10250-10259; worker TCP 10250, 10256, NodePort 30000-32767; CNI ports (e.g. Calico TCP 179 / UDP 4789, Flannel UDP 8472, Cilium TCP 4240 / UDP 8472); offline registry TCP ${registry_port}."
+  fi
 }
 
 command_exists() {
@@ -136,27 +134,59 @@ check_cmd_exits() {
 
 check_file_exits() {
   for f; do
-    if [[ -f $f ]]; then
-      error "The machine $f is not clean. Please clean $f the system."
+    if [[ -e "$f" || -L "$f" ]]; then
+      error "The machine path $f already exists and is not clean. Please clean $f and retry."
     fi
   done
 }
 
+check_service_not_active() {
+  if ! command_exists systemctl; then
+    return 0
+  fi
+  for unit; do
+    local state=""
+    state="$(systemctl is-active "${unit}" 2>/dev/null || true)"
+    if [[ "${state}" == "active" || "${state}" == "activating" || "${state}" == "reloading" ]]; then
+      error "Service ${unit} is currently ${state} on this host. Please run 'sealos reset' or clean up the existing cluster before retrying."
+    fi
+  done
+}
+
+check_service_not_exists() {
+  for unit; do
+    local unit_name="${unit%.service}.service"
+    if [[ -e "/etc/systemd/system/${unit_name}" || -L "/etc/systemd/system/${unit_name}" ]]; then
+      error "Systemd unit /etc/systemd/system/${unit_name} already exists on this host. Please run 'sealos reset' or clean up the existing unit before retrying."
+    fi
+  done
+}
+
+check_single_port_inuse() {
+  local port="$1"
+  local custom_msg="${2:-}"
+  local portOut=""
+  if command_exists ss; then
+    portOut="$(ss -Htanl "sport = :${port}" 2>/dev/null || true)"
+  elif command_exists lsof; then
+    portOut="$(lsof -nP -iTCP:"${port}" -sTCP:LISTEN 2>/dev/null || true)"
+  fi
+  if [ -n "${portOut}" ]; then
+    if [ -n "${custom_msg}" ]; then
+      error "${custom_msg}"
+    fi
+    error "Port: ${port} occupied. Please turn off the conflicting service."
+  fi
+}
+
 check_port_inuse() {
   local bin_dir=${BIN_DIR:-/usr/bin}
-  if ! command_exists lsof && [ -f ../opt/lsof ]; then
+  if ! command_exists ss && ! command_exists lsof && [ -f ../opt/lsof ]; then
     cp -au ../opt/lsof "${bin_dir}"
   fi
-  logger "Check port kubelet port 10249..10259, reserved port 5050..5054 inuse. Please wait..."
-  for port in {10249..10259} {5050..5054}; do
-    local portOut=""
-    if command_exists lsof; then
-      portOut="$(lsof -i :"${port}" 2>/dev/null || true)"
-    elif command_exists ss; then
-      portOut="$(ss -Htanl "sport = :${port}" 2>/dev/null || true)"
-    fi
-    if [ -n "$portOut" ]; then
-      error "Port: $port occupied. Please turn off port service."
-    fi
+  local ports=(10248 10249 10250 10251 10252 10253 10254 10255 10256 10257 10258 10259 5050 5051 5052 5053 5054 "$@")
+  logger "Check Kubernetes ports (${ports[*]}) inuse. Please wait..."
+  for port in "${ports[@]}"; do
+    check_single_port_inuse "${port}"
   done
 }

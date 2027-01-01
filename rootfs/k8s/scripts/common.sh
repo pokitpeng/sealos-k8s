@@ -66,11 +66,12 @@ check_service() {
 check_status() {
   for unit; do
     logger "Health check $unit!"
-    status=$(systemctl status "$unit" | grep Active | awk '{print $3}')
-    if [[ $status = "(running)" ]]; then
+    if systemctl is-active --quiet "$unit"; then
       logger "$unit is running"
     else
-      error "$unit status is error"
+      local state=""
+      state="$(systemctl is-active "$unit" 2>/dev/null || true)"
+      error "$unit status is error (state=${state:-unknown})"
     fi
   done
 }

@@ -85,7 +85,9 @@ is_dir_empty() {
   local dir="$1"
   [ -d "${dir}" ] || return 1
   local entry=""
-  entry="$(find "${dir}" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null || true)"
+  if ! entry="$(find "${dir}" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null)"; then
+    return 1
+  fi
   [ -z "${entry}" ]
 }
 
@@ -98,10 +100,12 @@ PREV_CRI_PARENT_DIR=""
 PREV_CRI_PARENT_DIR_OWNED=0
 PREV_CRI_CONFIG_DIR=""
 PREV_CRI_CONFIG_DIR_OWNED=0
+PREV_CRI_HOSTS_FILE=""
 PREV_CRI_DATA_DIR=""
 PREV_CRI_DATA_DIR_OWNED=0
 PREV_CRI_STATE_DIR=""
 PREV_CRI_STATE_DIR_OWNED=0
+PREV_CRI_LD_CONF=""
 
 load_existing_manifest() {
   local manifest_path="$1"
@@ -138,10 +142,12 @@ load_existing_manifest() {
       CRI_PARENT_DIR_OWNED) PREV_CRI_PARENT_DIR_OWNED="${val}" ;;
       CRI_CONFIG_DIR) PREV_CRI_CONFIG_DIR="${val}" ;;
       CRI_CONFIG_DIR_OWNED) PREV_CRI_CONFIG_DIR_OWNED="${val}" ;;
+      CRI_HOSTS_FILE) PREV_CRI_HOSTS_FILE="${val}" ;;
       CRI_DATA_DIR) PREV_CRI_DATA_DIR="${val}" ;;
       CRI_DATA_DIR_OWNED) PREV_CRI_DATA_DIR_OWNED="${val}" ;;
       CRI_STATE_DIR) PREV_CRI_STATE_DIR="${val}" ;;
       CRI_STATE_DIR_OWNED) PREV_CRI_STATE_DIR_OWNED="${val}" ;;
+      CRI_LD_CONF) PREV_CRI_LD_CONF="${val}" ;;
       *) ;;
     esac
   done <"${manifest_path}"
@@ -267,6 +273,27 @@ readonly CRI_SOCK_RAW CRI_SOCK CRI_STATE_DIR CRI_DEBUG_SOCK CRI_CERTS_DIR CRI_HO
 readonly MANIFEST_FILE MANIFEST_DIR SYSTEMD_UNIT_DIR LD_CONF_DIR
 readonly CRI_SERVICE="sealos-containerd.service"
 
+warn_if_prev_path_changed() {
+  local field="$1"
+  local prev_raw="$2"
+  local current="$3"
+  [ -n "${prev_raw}" ] || return 0
+  local prev_norm=""
+  if ! prev_norm="$(normalize_abs_path "${prev_raw}" 2>/dev/null)"; then
+    prev_norm="${prev_raw}"
+  fi
+  if [ "${prev_norm}" != "${current}" ]; then
+    warn "${field} changed on re-run (previous='${prev_norm}', current='${current}'); previous path will no longer be tracked by the updated manifest and may require manual cleanup."
+  fi
+}
+
+is_dedicated_manifest_dir() {
+  local dir="$1"
+  local base=""
+  base="$(basename "${dir}")"
+  [ "${dir}" = "/var/lib/sealos-k8s" ] || [ "${base}" = "sealos-k8s" ]
+}
+
 # Read existing manifest (if any) and determine ownership BEFORE creating or mutating any target directory.
 load_existing_manifest "${MANIFEST_FILE}"
 
@@ -276,6 +303,24 @@ CRI_CONFIG_DIR_OWNED="$(determine_dir_ownership "${CRI_CONFIG_DIR}" "${PREV_CRI_
 CRI_DATA_DIR_OWNED="$(determine_dir_ownership "${CRI_DATA_DIR}" "${PREV_CRI_DATA_DIR}" "${PREV_CRI_DATA_DIR_OWNED}")"
 CRI_STATE_DIR_OWNED="$(determine_dir_ownership "${CRI_STATE_DIR}" "${PREV_CRI_STATE_DIR}" "${PREV_CRI_STATE_DIR_OWNED}")"
 readonly CRI_PARENT_DIR_OWNED CRI_BIN_DIR_OWNED CRI_CONFIG_DIR_OWNED CRI_DATA_DIR_OWNED CRI_STATE_DIR_OWNED
+
+# Warn when primary directories or hosts.toml path changed compared to previous manifest,
+# and preserve previously recorded CRI_LD_CONF if the file still exists.
+if [ "${PREV_MANIFEST_VALID}" = "1" ]; then
+  warn_if_prev_path_changed "CRI_DATA_DIR" "${PREV_CRI_DATA_DIR}" "${CRI_DATA_DIR}"
+  warn_if_prev_path_changed "CRI_BIN_DIR" "${PREV_CRI_BIN_DIR}" "${CRI_BIN_DIR}"
+  warn_if_prev_path_changed "CRI_CONFIG_DIR" "${PREV_CRI_CONFIG_DIR}" "${CRI_CONFIG_DIR}"
+  warn_if_prev_path_changed "CRI_STATE_DIR" "${PREV_CRI_STATE_DIR}" "${CRI_STATE_DIR}"
+  warn_if_prev_path_changed "CRI_HOSTS_FILE" "${PREV_CRI_HOSTS_FILE}" "${CRI_HOSTS_FILE}"
+
+  if [ -n "${PREV_CRI_LD_CONF}" ]; then
+    prev_ld_conf_norm=""
+    if prev_ld_conf_norm="$(normalize_abs_path "${PREV_CRI_LD_CONF}" 2>/dev/null)" && \
+       [ -f "${prev_ld_conf_norm}" ] && [ ! -L "${prev_ld_conf_norm}" ]; then
+      CRI_LD_CONF="${prev_ld_conf_norm}"
+    fi
+  fi
+fi
 
 # Carry forward previously recorded binary files when retrying against the same CRI_BIN_DIR.
 if [ "${PREV_MANIFEST_VALID}" = "1" ] && [ -n "${PREV_CRI_BIN_DIR}" ] && [ -n "${PREV_CRI_BIN_FILES}" ]; then
@@ -315,8 +360,18 @@ write_install_manifest() {
   local bin_files_csv=""
   bin_files_csv="$(format_installed_bin_files)"
 
-  mkdir -p -m 0700 "${MANIFEST_DIR}"
-  chmod 0700 "${MANIFEST_DIR}"
+  local manifest_dir_created=0
+  if [ ! -e "${MANIFEST_DIR}" ] && [ ! -L "${MANIFEST_DIR}" ]; then
+    mkdir -p -m 0700 "${MANIFEST_DIR}"
+    manifest_dir_created=1
+  elif [ ! -d "${MANIFEST_DIR}" ]; then
+    error "Manifest parent path exists and is not a directory: ${MANIFEST_DIR}"
+  fi
+  if [ "${manifest_dir_created}" = "1" ] || is_dedicated_manifest_dir "${MANIFEST_DIR}"; then
+    if [ ! -L "${MANIFEST_DIR}" ]; then
+      chmod 0700 "${MANIFEST_DIR}"
+    fi
+  fi
 
   tmp_manifest="$(mktemp "${MANIFEST_DIR}/.cri-install.manifest.XXXXXX")"
   chmod 0600 "${tmp_manifest}"
@@ -535,8 +590,8 @@ fi
 # Final atomic manifest update before starting service
 write_install_manifest
 
-systemctl enable "${CRI_SERVICE}"
 systemctl daemon-reload
+systemctl enable "${CRI_SERVICE}"
 systemctl restart "${CRI_SERVICE}"
 check_status "${CRI_SERVICE}"
 

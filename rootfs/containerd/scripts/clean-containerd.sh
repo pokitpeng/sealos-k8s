@@ -20,7 +20,7 @@
 has_unsafe_shell_metachars() {
   local raw="$1"
   case "${raw}" in
-    *$'\n'*|*$'\r'*|*'$( '*|*'$('*|*'`'*|*';'*|*'|'*|*'&'*|*'<'*|*'>'*)
+    *$'\n'*|*$'\r'*|*'$('*|*'`'*|*';'*|*'|'*|*'&'*|*'<'*|*'>'*)
       return 0
       ;;
   esac
@@ -95,6 +95,7 @@ is_protected_clean_path() {
     "/bin" \
     "/sbin" \
     "/etc/systemd" \
+    "/etc/ld.so.conf.d" \
     "/opt/cni" \
     "/etc/cni" \
     "/var/lib/cni" \
@@ -330,11 +331,19 @@ load_install_manifest() {
     [ -z "${line}" ] && continue
     [[ "${line}" == \#* ]] && continue
     if [[ "${line}" != *=* ]]; then
-      warn "Ignoring malformed line in install manifest ${manifest_path}"
-      continue
+      warn "Malformed line in install manifest ${manifest_path}; refusing to parse."
+      return 1
     fi
     key="${line%%=*}"
     val="${line#*=}"
+    if [ -z "${key}" ]; then
+      warn "Malformed line with empty key in install manifest ${manifest_path}; refusing to parse."
+      return 1
+    fi
+    if [[ "${key}" == *_OWNED ]] && [ "${val}" != "0" ] && [ "${val}" != "1" ]; then
+      warn "Invalid ownership flag '${key}=${val}' in install manifest ${manifest_path} (expected 0 or 1); refusing to parse."
+      return 1
+    fi
     case "${key}" in
       SCHEMA_VERSION) MF_SCHEMA_VERSION="${val}" ;;
       INSTALLED_AT) MF_INSTALLED_AT="${val}" ;;

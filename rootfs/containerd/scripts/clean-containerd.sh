@@ -15,7 +15,9 @@
 #
 # Modified for sealos-k8s: node-local install manifest as primary source of truth,
 # non-destructive ownership-aware isolated cleanup for sealos-containerd only,
-# with strict path normalization, traversal rejection, and protected directory blacklist.
+# with graceful isolated crictl cleanup, precise isolated shim termination,
+# reverse-order isolated mountpoint unmounting, rm failure preservation of manifest,
+# strict path normalization, traversal rejection, and protected directory blacklist.
 
 has_unsafe_shell_metachars() {
   local raw="$1"
@@ -105,6 +107,10 @@ is_protected_clean_path() {
     "/etc/containerd" \
     "/run/containerd" \
     "/var/run/containerd" \
+    "/run/docker" \
+    "/var/run/docker" \
+    "/run/docker.sock" \
+    "/var/run/docker.sock" \
     "/etc/kubernetes" \
     "/var/lib/etcd" \
     "/var/lib/kubelet" \
@@ -168,6 +174,10 @@ is_dedicated_cri_parent_dir() {
   return 1
 }
 
+# Return codes:
+#   0 = removed cleanly (or dry-run)
+#   1 = failed path safety check (unsafe)
+#   2 = rm -rf failed or target still exists
 safe_remove_dir() {
   local label="$1"
   local raw="$2"
@@ -180,7 +190,12 @@ safe_remove_dir() {
     logger "[dry-run] would remove ${label}: ${norm}"
     return 0
   fi
-  rm -rf -- "${norm}"
+  local rm_rc=0
+  rm -rf -- "${norm}" || rm_rc=$?
+  if [ "${rm_rc}" -ne 0 ] || [ -e "${norm}" ] || [ -L "${norm}" ]; then
+    warn "Failed to remove ${label}: ${norm} (rm exit=${rm_rc}; directory or mountpoint may still be busy)"
+    return 2
+  fi
   return 0
 }
 
@@ -242,7 +257,12 @@ safe_remove_file_under_dir() {
     logger "[dry-run] would remove ${label}: ${norm_file}"
     return 0
   fi
-  rm -f -- "${norm_file}"
+  local rm_rc=0
+  rm -f -- "${norm_file}" || rm_rc=$?
+  if [ "${rm_rc}" -ne 0 ] || [ -e "${norm_file}" ] || [ -L "${norm_file}" ]; then
+    warn "Failed to remove ${label}: ${norm_file} (rm exit=${rm_rc})"
+    return 2
+  fi
   return 0
 }
 
@@ -266,7 +286,11 @@ clean_cri_bin_dir() {
     warn "Skip removing unsafe CRI bin dir: ${raw_bin_dir}"
     return 1
   fi
-  safe_remove_dir "CRI bin dir" "${norm_bin_dir}" || return 1
+  local rc=0
+  safe_remove_dir "CRI bin dir" "${norm_bin_dir}" || rc=$?
+  if [ "${rc}" -ne 0 ]; then
+    return "${rc}"
+  fi
 
   # Only remove the parent directory when it is a dedicated isolated directory
   # (e.g. /opt/sealos-cri or */sealos-cri/bin) and also passes the safety check.
@@ -275,10 +299,576 @@ clean_cri_bin_dir() {
   local norm_parent=""
   if norm_parent="$(is_safe_clean_path "${parent_dir}")"; then
     if is_dedicated_cri_parent_dir "${norm_bin_dir}" "${norm_parent}"; then
-      safe_remove_dir "CRI dedicated parent dir" "${norm_parent}" || true
+      local prc=0
+      safe_remove_dir "CRI dedicated parent dir" "${norm_parent}" || prc=$?
+      if [ "${prc}" -eq 2 ]; then
+        return 2
+      fi
     fi
   fi
   return 0
+}
+
+run_with_timeout() {
+  local seconds="$1"
+  shift
+  if command -v timeout >/dev/null 2>&1; then
+    timeout "${seconds}" "$@"
+  else
+    "$@"
+  fi
+}
+
+# 1. Gracefully stop/remove isolated containers & pod sandboxes using ONLY the
+#    isolated ${cri_bin_dir}/crictl (never falling back to host $PATH crictl)
+#    and an explicitly validated isolated socket endpoint.
+cleanup_isolated_containers_via_crictl() {
+  local raw_bin_dir="$1"
+  local raw_sock="$2"
+
+  if [ -z "${raw_bin_dir}" ] || [ -z "${raw_sock}" ]; then
+    return 0
+  fi
+
+  local norm_bin_dir=""
+  if ! norm_bin_dir="$(is_safe_clean_path "${raw_bin_dir}")"; then
+    warn "Skip isolated crictl cleanup: unsafe CRI bin dir '${raw_bin_dir}'"
+    return 0
+  fi
+
+  local norm_sock=""
+  if ! norm_sock="$(is_safe_clean_path "${raw_sock}")"; then
+    warn "Skip isolated crictl cleanup: unsafe CRI socket '${raw_sock}'"
+    return 0
+  fi
+
+  local crictl_bin="${norm_bin_dir}/crictl"
+  if ! crictl_bin="$(is_safe_clean_path "${crictl_bin}")"; then
+    warn "Skip isolated crictl cleanup: unsafe crictl path '${norm_bin_dir}/crictl'"
+    return 0
+  fi
+
+  if [ ! -S "${norm_sock}" ]; then
+    return 0
+  fi
+
+  if [ ! -x "${crictl_bin}" ] || [ -d "${crictl_bin}" ]; then
+    return 0
+  fi
+
+  local endpoint="unix://${norm_sock}"
+  if [ "${SEALOS_CLEAN_DRY_RUN:-0}" = "1" ]; then
+    logger "[dry-run] would stop/remove isolated containers and pod sandboxes via ${crictl_bin} (${endpoint})"
+    return 0
+  fi
+
+  logger "Gracefully cleaning isolated containers and pod sandboxes via ${crictl_bin} (${endpoint})"
+
+  local cids_out=""
+  local rc=0
+  cids_out="$(run_with_timeout 20 "${crictl_bin}" --runtime-endpoint "${endpoint}" --image-endpoint "${endpoint}" ps -aq 2>/dev/null)" || rc=$?
+  if [ "${rc}" -ne 0 ]; then
+    warn "Isolated crictl ps -aq failed (exit=${rc}) for ${endpoint}; continuing cleanup."
+  else
+    local cids=()
+    local cid=""
+    while IFS= read -r cid; do
+      cid="${cid%$'\r'}"
+      cid="${cid#"${cid%%[![:space:]]*}"}"
+      cid="${cid%"${cid##*[![:space:]]}"}"
+      [ -n "${cid}" ] && cids+=("${cid}")
+    done <<<"${cids_out}"
+
+    if [ "${#cids[@]}" -gt 0 ]; then
+      if ! run_with_timeout 20 "${crictl_bin}" --runtime-endpoint "${endpoint}" --image-endpoint "${endpoint}" stop "${cids[@]}" >/dev/null 2>&1; then
+        warn "Isolated crictl stop returned non-zero for ${endpoint}; continuing cleanup."
+      fi
+      if ! run_with_timeout 20 "${crictl_bin}" --runtime-endpoint "${endpoint}" --image-endpoint "${endpoint}" rm -f "${cids[@]}" >/dev/null 2>&1; then
+        warn "Isolated crictl rm -f returned non-zero for ${endpoint}; continuing cleanup."
+      fi
+    fi
+  fi
+
+  local pids_out=""
+  rc=0
+  pids_out="$(run_with_timeout 20 "${crictl_bin}" --runtime-endpoint "${endpoint}" --image-endpoint "${endpoint}" pods -q 2>/dev/null)" || rc=$?
+  if [ "${rc}" -ne 0 ]; then
+    warn "Isolated crictl pods -q failed (exit=${rc}) for ${endpoint}; continuing cleanup."
+  else
+    local pids=()
+    local pod_id=""
+    while IFS= read -r pod_id; do
+      pod_id="${pod_id%$'\r'}"
+      pod_id="${pod_id#"${pod_id%%[![:space:]]*}"}"
+      pod_id="${pod_id%"${pod_id##*[![:space:]]}"}"
+      [ -n "${pod_id}" ] && pids+=("${pod_id}")
+    done <<<"${pids_out}"
+
+    if [ "${#pids[@]}" -gt 0 ]; then
+      if ! run_with_timeout 20 "${crictl_bin}" --runtime-endpoint "${endpoint}" --image-endpoint "${endpoint}" stopp "${pids[@]}" >/dev/null 2>&1; then
+        warn "Isolated crictl stopp returned non-zero for ${endpoint}; continuing cleanup."
+      fi
+      if ! run_with_timeout 20 "${crictl_bin}" --runtime-endpoint "${endpoint}" --image-endpoint "${endpoint}" rmp -f "${pids[@]}" >/dev/null 2>&1; then
+        warn "Isolated crictl rmp -f returned non-zero for ${endpoint}; continuing cleanup."
+      fi
+    fi
+  fi
+
+  return 0
+}
+
+# 2. Precisely identify and terminate ONLY containerd-shim processes belonging
+#    to this isolated sealos-containerd instance. Never use pkill/killall and
+#    never touch host containerd or Docker shims.
+PROC_ARGV=()
+read_proc_cmdline() {
+  local cmdline_file="$1"
+  PROC_ARGV=()
+  [ -r "${cmdline_file}" ] || return 1
+  local arg=""
+  {
+    while IFS= read -r -d '' arg; do
+      PROC_ARGV+=("${arg}")
+    done <"${cmdline_file}"
+  } 2>/dev/null || return 1
+  if [ -n "${arg}" ]; then
+    PROC_ARGV+=("${arg}")
+  fi
+  [ "${#PROC_ARGV[@]}" -gt 0 ]
+}
+
+arg_mentions_host_runtime() {
+  local raw_arg="$1"
+  local candidate="${raw_arg#*=}"
+  candidate="${candidate#unix://}"
+  local norm_candidate=""
+  norm_candidate="$(normalize_clean_path_lexical "${candidate}" 2>/dev/null || printf '%s' "${candidate}")"
+
+  local check_val=""
+  for check_val in "${raw_arg}" "${candidate}" "${norm_candidate}"; do
+    case "${check_val}" in
+      /run/containerd|/run/containerd/*|*/run/containerd/*|\
+      /var/run/containerd|/var/run/containerd/*|*/var/run/containerd/*|\
+      /run/docker|/run/docker/*|/run/docker.sock|*/run/docker/*|*/run/docker.sock|\
+      /var/run/docker|/var/run/docker/*|/var/run/docker.sock|*/var/run/docker/*|*/var/run/docker.sock|\
+      /var/lib/docker|/var/lib/docker/*|*/var/lib/docker/*|\
+      /var/lib/containerd|/var/lib/containerd/*|*/var/lib/containerd/*)
+        return 0
+        ;;
+    esac
+  done
+  return 1
+}
+
+shim_argv_matches_isolated_instance() {
+  local norm_bin_dir="$1"
+  local norm_sock="$2"
+  local norm_state_dir="$3"
+  shift 3
+
+  [ "$#" -gt 0 ] || return 1
+  if [ -z "${norm_sock}" ] && [ -z "${norm_state_dir}" ]; then
+    return 1
+  fi
+
+  local argv=("$@")
+  local arg0="${argv[0]}"
+  [ -n "${arg0}" ] || return 1
+
+  local base0="${arg0##*/}"
+  local is_shim_exec=0
+  if [[ "${base0}" == containerd-shim* ]]; then
+    is_shim_exec=1
+  elif [ -n "${norm_bin_dir}" ] && [[ "${arg0}" == "${norm_bin_dir}/"* ]] && [[ "${base0}" == *shim* ]]; then
+    is_shim_exec=1
+  fi
+  [ "${is_shim_exec}" -eq 1 ] || return 1
+
+  # Reject immediately if any argv entry references host containerd or Docker paths.
+  local item=""
+  for item in "${argv[@]}"; do
+    if arg_mentions_host_runtime "${item}"; then
+      return 1
+    fi
+  done
+
+  # Also allow matching resolved realpaths (e.g. /var/run -> /run) when safe.
+  local sock_targets=()
+  if [ -n "${norm_sock}" ]; then
+    sock_targets+=("${norm_sock}")
+    if command -v realpath >/dev/null 2>&1; then
+      local res_sock=""
+      res_sock="$(realpath -m -- "${norm_sock}" 2>/dev/null || true)"
+      if [ -n "${res_sock}" ] && [ "${res_sock}" != "${norm_sock}" ] && is_safe_clean_path "${res_sock}" >/dev/null 2>&1; then
+        sock_targets+=("${res_sock}")
+      fi
+    fi
+  fi
+
+  local state_targets=()
+  if [ -n "${norm_state_dir}" ]; then
+    state_targets+=("${norm_state_dir}")
+    if command -v realpath >/dev/null 2>&1; then
+      local res_state=""
+      res_state="$(realpath -m -- "${norm_state_dir}" 2>/dev/null || true)"
+      if [ -n "${res_state}" ] && [ "${res_state}" != "${norm_state_dir}" ] && is_safe_clean_path "${res_state}" >/dev/null 2>&1; then
+        state_targets+=("${res_state}")
+      fi
+    fi
+  fi
+
+  local matched_isolated=0
+  local i=1
+  local argc="${#argv[@]}"
+  while [ "${i}" -lt "${argc}" ]; do
+    local tok="${argv[i]}"
+    local addr_val=""
+    local bundle_val=""
+
+    case "${tok}" in
+      -address|--address)
+        if [ $((i + 1)) -lt "${argc}" ]; then
+          addr_val="${argv[i + 1]}"
+          i=$((i + 1))
+        fi
+        ;;
+      -address=*)
+        addr_val="${tok#-address=}"
+        ;;
+      --address=*)
+        addr_val="${tok#--address=}"
+        ;;
+      -bundle|--bundle)
+        if [ $((i + 1)) -lt "${argc}" ]; then
+          bundle_val="${argv[i + 1]}"
+          i=$((i + 1))
+        fi
+        ;;
+      -bundle=*)
+        bundle_val="${tok#-bundle=}"
+        ;;
+      --bundle=*)
+        bundle_val="${tok#--bundle=}"
+        ;;
+    esac
+
+    if [ -n "${addr_val}" ] && [ "${#sock_targets[@]}" -gt 0 ]; then
+      local addr_path="${addr_val#unix://}"
+      local norm_addr=""
+      if norm_addr="$(normalize_clean_path_lexical "${addr_path}" 2>/dev/null)"; then
+        local st=""
+        for st in "${sock_targets[@]}"; do
+          if [ "${norm_addr}" = "${st}" ]; then
+            matched_isolated=1
+            break
+          fi
+        done
+      fi
+    fi
+
+    if [ -n "${bundle_val}" ] && [ "${#state_targets[@]}" -gt 0 ]; then
+      local norm_bundle=""
+      if norm_bundle="$(normalize_clean_path_lexical "${bundle_val}" 2>/dev/null)"; then
+        local sd=""
+        for sd in "${state_targets[@]}"; do
+          if [[ "${norm_bundle}" == "${sd}/"* ]]; then
+            matched_isolated=1
+            break
+          fi
+        done
+      fi
+    fi
+
+    i=$((i + 1))
+  done
+
+  [ "${matched_isolated}" -eq 1 ]
+}
+
+find_isolated_shim_pids() {
+  local raw_bin_dir="$1"
+  local raw_sock="$2"
+  local raw_state_dir="$3"
+  local proc_root="${SEALOS_PROC_ROOT:-/proc}"
+
+  local norm_bin_dir=""
+  if [ -n "${raw_bin_dir}" ]; then
+    norm_bin_dir="$(is_safe_clean_path "${raw_bin_dir}" 2>/dev/null || true)"
+  fi
+
+  local norm_sock=""
+  if [ -n "${raw_sock}" ]; then
+    norm_sock="$(is_safe_clean_path "${raw_sock}" 2>/dev/null || true)"
+  fi
+
+  local norm_state_dir=""
+  if [ -n "${raw_state_dir}" ]; then
+    norm_state_dir="$(is_safe_clean_path "${raw_state_dir}" 2>/dev/null || true)"
+  fi
+
+  if [ -z "${norm_sock}" ] && [ -z "${norm_state_dir}" ]; then
+    return 0
+  fi
+
+  local self_pid="$$"
+  local bash_pid="${BASHPID:-$$}"
+  local cmdline_file=""
+  local pid_dir=""
+  local pid=""
+
+  for cmdline_file in "${proc_root}"/[0-9]*/cmdline; do
+    [ -r "${cmdline_file}" ] || continue
+    pid_dir="${cmdline_file%/cmdline}"
+    pid="${pid_dir##*/}"
+    [[ "${pid}" =~ ^[0-9]+$ ]] || continue
+    if [ "${pid}" = "${self_pid}" ] || [ "${pid}" = "${bash_pid}" ]; then
+      continue
+    fi
+    if ! read_proc_cmdline "${cmdline_file}"; then
+      continue
+    fi
+    if shim_argv_matches_isolated_instance "${norm_bin_dir}" "${norm_sock}" "${norm_state_dir}" "${PROC_ARGV[@]}"; then
+      printf '%s\n' "${pid}"
+    fi
+  done
+}
+
+cleanup_isolated_shims() {
+  local raw_bin_dir="$1"
+  local raw_sock="$2"
+  local raw_state_dir="$3"
+
+  local norm_sock=""
+  if [ -n "${raw_sock}" ]; then
+    norm_sock="$(is_safe_clean_path "${raw_sock}" 2>/dev/null || true)"
+  fi
+  local norm_state_dir=""
+  if [ -n "${raw_state_dir}" ]; then
+    norm_state_dir="$(is_safe_clean_path "${raw_state_dir}" 2>/dev/null || true)"
+  fi
+
+  if [ -z "${norm_sock}" ] && [ -z "${norm_state_dir}" ]; then
+    warn "Skip isolated containerd-shim cleanup: neither CRI socket nor state dir passed safety checks."
+    return 0
+  fi
+
+  local pids=()
+  local pid=""
+  while IFS= read -r pid; do
+    [ -n "${pid}" ] && pids+=("${pid}")
+  done < <(find_isolated_shim_pids "${raw_bin_dir}" "${raw_sock}" "${raw_state_dir}")
+
+  if [ "${#pids[@]}" -eq 0 ]; then
+    return 0
+  fi
+
+  if [ "${SEALOS_CLEAN_DRY_RUN:-0}" = "1" ]; then
+    logger "[dry-run] would terminate isolated containerd-shim PIDs: ${pids[*]}"
+    return 0
+  fi
+
+  logger "Terminating isolated containerd-shim PIDs (${norm_sock:-${norm_state_dir}}): ${pids[*]}"
+  for pid in "${pids[@]}"; do
+    kill -TERM "${pid}" 2>/dev/null || true
+  done
+
+  local attempt=0
+  local alive=()
+  for attempt in $(seq 1 15); do
+    alive=()
+    for pid in "${pids[@]}"; do
+      if kill -0 "${pid}" 2>/dev/null; then
+        alive+=("${pid}")
+      fi
+    done
+    if [ "${#alive[@]}" -eq 0 ]; then
+      return 0
+    fi
+    sleep 0.2
+  done
+
+  alive=()
+  for pid in "${pids[@]}"; do
+    if kill -0 "${pid}" 2>/dev/null; then
+      alive+=("${pid}")
+    fi
+  done
+
+  if [ "${#alive[@]}" -gt 0 ]; then
+    warn "Isolated containerd-shim PIDs did not exit after SIGTERM; sending SIGKILL: ${alive[*]}"
+    for pid in "${alive[@]}"; do
+      kill -KILL "${pid}" 2>/dev/null || true
+    done
+    for attempt in $(seq 1 5); do
+      local still_alive=0
+      for pid in "${alive[@]}"; do
+        if kill -0 "${pid}" 2>/dev/null; then
+          still_alive=1
+          break
+        fi
+      done
+      [ "${still_alive}" -eq 0 ] && break
+      sleep 0.2
+    done
+  fi
+
+  return 0
+}
+
+# 3. Precisely list and unmount ONLY residual mountpoints under an isolated
+#    directory, decoding /proc/mounts octal escapes and unmounting deepest first.
+DECODED_MOUNT_PATH=""
+decode_proc_mount_path() {
+  local raw="$1"
+  DECODED_MOUNT_PATH=""
+  if [[ "${raw}" != *\\* ]]; then
+    if [[ "${raw}" == *$'\n'* || "${raw}" == *$'\r'* ]]; then
+      return 1
+    fi
+    DECODED_MOUNT_PATH="${raw}"
+    return 0
+  fi
+
+  local out=""
+  local rem="${raw}"
+  while [[ "${rem}" == *\\* ]]; do
+    local before="${rem%%\\*}"
+    local after="${rem#*\\}"
+    out+="${before}"
+    if [[ "${after}" =~ ^([0-7]{3})(.*)$ ]]; then
+      local oct="${BASH_REMATCH[1]}"
+      case "${oct}" in
+        000|012|015)
+          return 1
+          ;;
+      esac
+      local decoded_char=""
+      printf -v decoded_char '%b' "\\0${oct}"
+      out+="${decoded_char}"
+      rem="${BASH_REMATCH[2]}"
+    else
+      out+="\\"
+      rem="${after}"
+    fi
+  done
+  out+="${rem}"
+  if [[ "${out}" == *$'\n'* || "${out}" == *$'\r'* ]]; then
+    return 1
+  fi
+  DECODED_MOUNT_PATH="${out}"
+  return 0
+}
+
+list_mounts_under_dir() {
+  local raw_dir="$1"
+  local required_child_prefix="${2:-}"
+  local mounts_file="${SEALOS_PROC_MOUNTS:-/proc/mounts}"
+
+  local norm_dir=""
+  if ! norm_dir="$(is_safe_clean_path "${raw_dir}")"; then
+    return 1
+  fi
+
+  [ -r "${mounts_file}" ] || return 0
+
+  local prefixes=("${norm_dir}")
+  if command -v realpath >/dev/null 2>&1; then
+    local resolved_dir=""
+    resolved_dir="$(realpath -m -- "${norm_dir}" 2>/dev/null || true)"
+    if [ -n "${resolved_dir}" ] && [ "${resolved_dir}" != "${norm_dir}" ] && is_safe_clean_path "${resolved_dir}" >/dev/null 2>&1; then
+      prefixes+=("${resolved_dir}")
+    fi
+  fi
+
+  local matched_lines=()
+  local dev=""
+  local raw_mnt=""
+  local rest=""
+  while IFS=$' \t' read -r dev raw_mnt rest; do
+    [ -n "${raw_mnt}" ] || continue
+    if ! decode_proc_mount_path "${raw_mnt}"; then
+      continue
+    fi
+    local mnt="${DECODED_MOUNT_PATH}"
+    while [ "${#mnt}" -gt 1 ] && [[ "${mnt}" == */ ]]; do
+      mnt="${mnt%/}"
+    done
+    if is_protected_clean_path "${mnt}"; then
+      continue
+    fi
+
+    local matched=0
+    local pfx=""
+    for pfx in "${prefixes[@]}"; do
+      if [ -n "${required_child_prefix}" ]; then
+        if [[ "${mnt}" == "${pfx}/${required_child_prefix}"* ]]; then
+          matched=1
+          break
+        fi
+      else
+        if [ "${mnt}" = "${pfx}" ] || [[ "${mnt}" == "${pfx}/"* ]]; then
+          matched=1
+          break
+        fi
+      fi
+    done
+
+    if [ "${matched}" -eq 1 ]; then
+      matched_lines+=("${#mnt}"$'\t'"${mnt}")
+    fi
+  done <"${mounts_file}"
+
+  if [ "${#matched_lines[@]}" -eq 0 ]; then
+    return 0
+  fi
+
+  local entry=""
+  printf '%s\n' "${matched_lines[@]}" | LC_ALL=C sort -t $'\t' -k1,1nr -k2,2r | while IFS= read -r entry; do
+    printf '%s\n' "${entry#*$'\t'}"
+  done
+}
+
+umount_under_dir() {
+  local label="$1"
+  local raw_dir="$2"
+  local required_child_prefix="${3:-}"
+
+  local norm_dir=""
+  if ! norm_dir="$(is_safe_clean_path "${raw_dir}")"; then
+    warn "Skip unmounting under unsafe ${label}: ${raw_dir}"
+    return 1
+  fi
+
+  local mounts=()
+  local mnt=""
+  while IFS= read -r mnt; do
+    [ -n "${mnt}" ] && mounts+=("${mnt}")
+  done < <(list_mounts_under_dir "${norm_dir}" "${required_child_prefix}")
+
+  if [ "${#mounts[@]}" -eq 0 ]; then
+    return 0
+  fi
+
+  if [ "${SEALOS_CLEAN_DRY_RUN:-0}" = "1" ]; then
+    for mnt in "${mounts[@]}"; do
+      logger "[dry-run] would unmount ${label} mountpoint: ${mnt}"
+    done
+    return 0
+  fi
+
+  local had_err=0
+  for mnt in "${mounts[@]}"; do
+    logger "Unmounting residual ${label} mountpoint: ${mnt}"
+    if ! umount -- "${mnt}" 2>/dev/null; then
+      warn "Standard umount failed for ${mnt}; trying lazy unmount (umount -l)."
+      if ! umount -l -- "${mnt}" 2>/dev/null; then
+        warn "Failed to unmount ${label} mountpoint (umount and umount -l both failed): ${mnt}"
+        had_err=1
+      fi
+    fi
+  done
+
+  return "${had_err}"
 }
 
 # Parsed manifest fields (populated strictly via whitelisted pure-bash read; never source/eval)
@@ -465,6 +1055,8 @@ clean_from_manifest() {
   local systemd_unit_dir="$6"
   local ld_conf_dir="$7"
   local had_unsafe=0
+  local had_remove_error=0
+  local rc=0
 
   logger "Loaded node-local CRI install manifest (${manifest_path}, schema=${MF_SCHEMA_VERSION}, installed_at=${MF_INSTALLED_AT:-unknown})"
 
@@ -474,24 +1066,49 @@ clean_from_manifest() {
   warn_if_path_drift "SEALOS_SYS_CRI_ENDPOINT" "${ext_sock}" "${MF_CRI_SOCK}"
   warn_if_path_drift "SEALOS_SYS_CRI_BIN_DIR" "${ext_bin_dir}" "${MF_CRI_BIN_DIR}"
 
-  # 1. Stop/disable isolated systemd service
+  # 1. Gracefully stop/remove isolated containers & pod sandboxes BEFORE stopping
+  #    sealos-containerd.service, using ONLY isolated ${MF_CRI_BIN_DIR}/crictl.
+  cleanup_isolated_containers_via_crictl "${MF_CRI_BIN_DIR}" "${MF_CRI_SOCK}"
+
+  # 2. Stop/disable isolated systemd service
   local cri_service="${MF_CRI_SERVICE:-sealos-containerd.service}"
   cleanup_systemd_service "${cri_service}" "${systemd_unit_dir}" || had_unsafe=1
 
-  # 2. Clean CRI config dir (OWNED=1 -> rm -rf; OWNED=0 -> precise recorded files + rmdir if empty)
+  # 3. Precisely terminate residual containerd-shim processes belonging ONLY to
+  #    this isolated instance (KillMode=process leaves shims alive after stop).
+  #    Only match -bundle against CRI_STATE_DIR when CRI_STATE_DIR is OWNED=1.
+  local shim_state_dir=""
+  if [ "${MF_CRI_STATE_DIR_OWNED}" = "1" ]; then
+    shim_state_dir="${MF_CRI_STATE_DIR}"
+  fi
+  cleanup_isolated_shims "${MF_CRI_BIN_DIR}" "${MF_CRI_SOCK}" "${shim_state_dir}"
+
+  # 4. Clean CRI config dir (OWNED=1 -> rm -rf; OWNED=0 -> precise recorded files + rmdir if empty)
   local norm_cfg_dir=""
   if [ -n "${MF_CRI_CONFIG_DIR}" ]; then
     if ! norm_cfg_dir="$(is_safe_clean_path "${MF_CRI_CONFIG_DIR}")"; then
       warn "Skip removing unsafe CRI config dir from manifest: ${MF_CRI_CONFIG_DIR}"
       had_unsafe=1
     elif [ "${MF_CRI_CONFIG_DIR_OWNED}" = "1" ]; then
-      safe_remove_dir "CRI config dir" "${norm_cfg_dir}" || had_unsafe=1
+      rc=0
+      safe_remove_dir "CRI config dir" "${norm_cfg_dir}" || rc=$?
+      if [ "${rc}" -eq 1 ]; then
+        had_unsafe=1
+      elif [ "${rc}" -ne 0 ]; then
+        had_remove_error=1
+      fi
     else
       logger "CRI config dir ${norm_cfg_dir} is shared (OWNED=0); removing only recorded sealos-containerd config files"
       if [ -n "${MF_CRI_CONFIG_FILE}" ]; then
         local norm_cfg_file=""
         if norm_cfg_file="$(is_safe_clean_path "${MF_CRI_CONFIG_FILE}")" && [ "$(dirname "${norm_cfg_file}")" = "${norm_cfg_dir}" ]; then
-          safe_remove_file_under_dir "CRI config file" "${norm_cfg_dir}" "${norm_cfg_file}" || had_unsafe=1
+          rc=0
+          safe_remove_file_under_dir "CRI config file" "${norm_cfg_dir}" "${norm_cfg_file}" || rc=$?
+          if [ "${rc}" -eq 1 ]; then
+            had_unsafe=1
+          elif [ "${rc}" -ne 0 ]; then
+            had_remove_error=1
+          fi
         else
           warn "Skip removing unsafe or out-of-dir CRI config file: ${MF_CRI_CONFIG_FILE}"
           had_unsafe=1
@@ -501,7 +1118,13 @@ clean_from_manifest() {
       local crictl_file="${MF_CRI_CRICTL_FILE:-${norm_cfg_dir}/crictl.yaml}"
       local norm_crictl_file=""
       if norm_crictl_file="$(is_safe_clean_path "${crictl_file}")" && [ "$(dirname "${norm_crictl_file}")" = "${norm_cfg_dir}" ] && [ "$(basename "${norm_crictl_file}")" = "crictl.yaml" ]; then
-        safe_remove_file_under_dir "CRI crictl config file" "${norm_cfg_dir}" "${norm_crictl_file}" || had_unsafe=1
+        rc=0
+        safe_remove_file_under_dir "CRI crictl config file" "${norm_cfg_dir}" "${norm_crictl_file}" || rc=$?
+        if [ "${rc}" -eq 1 ]; then
+          had_unsafe=1
+        elif [ "${rc}" -ne 0 ]; then
+          had_remove_error=1
+        fi
       else
         warn "Skip removing unsafe or unexpected CRI crictl file: ${crictl_file}"
         had_unsafe=1
@@ -517,7 +1140,13 @@ clean_from_manifest() {
         if [ -n "${norm_hosts_file}" ] && \
            [ "$(basename "${norm_hosts_file}")" = "hosts.toml" ] && \
            [ "$(dirname "${hosts_parent}")" = "${expected_certs_dir}" ]; then
-          safe_remove_file_under_dir "CRI registry hosts file" "${norm_cfg_dir}" "${norm_hosts_file}" || had_unsafe=1
+          rc=0
+          safe_remove_file_under_dir "CRI registry hosts file" "${norm_cfg_dir}" "${norm_hosts_file}" || rc=$?
+          if [ "${rc}" -eq 1 ]; then
+            had_unsafe=1
+          elif [ "${rc}" -ne 0 ]; then
+            had_remove_error=1
+          fi
           safe_rmdir_if_empty "CRI registry host certs dir" "${hosts_parent}" || true
         else
           warn "Skip removing unsafe or unexpected CRI hosts file: ${MF_CRI_HOSTS_FILE}"
@@ -539,36 +1168,45 @@ clean_from_manifest() {
     fi
   fi
 
-  # 3. Clean CRI data dir (OWNED=1 -> rm -rf; OWNED=0 -> preserve existing contents, rmdir only if empty)
-  local norm_data_dir=""
-  if [ -n "${MF_CRI_DATA_DIR}" ]; then
-    if ! norm_data_dir="$(is_safe_clean_path "${MF_CRI_DATA_DIR}")"; then
-      warn "Skip removing unsafe CRI storage dir from manifest: ${MF_CRI_DATA_DIR}"
-      had_unsafe=1
-    elif [ "${MF_CRI_DATA_DIR_OWNED}" = "1" ]; then
-      safe_remove_dir "CRI storage dir" "${norm_data_dir}" || had_unsafe=1
-    else
-      warn "Preserving non-owned CRI storage dir (pre-existing contents detected at install time): ${norm_data_dir}"
-      safe_rmdir_if_empty "CRI storage dir" "${norm_data_dir}" || true
-    fi
-  fi
-
-  # 4. Clean CRI state dir (OWNED=1 -> rm -rf; OWNED=0 -> remove only recorded sockets + rmdir if empty)
+  # 5. Unmount residual isolated mounts & clean CRI state dir BEFORE CRI data dir
+  #    (overlayfs task rootfs mounts under state dir reference snapshotter layers under data dir).
+  #    OWNED=1 -> unmount all mounts under dir + rm -rf;
+  #    OWNED=0 -> unmount ONLY containerd-owned io.containerd.* subpaths + remove recorded sockets + rmdir if empty.
   local norm_state_dir=""
   if [ -n "${MF_CRI_STATE_DIR}" ]; then
     if ! norm_state_dir="$(is_safe_clean_path "${MF_CRI_STATE_DIR}")"; then
       warn "Skip removing unsafe CRI state dir from manifest: ${MF_CRI_STATE_DIR}"
       had_unsafe=1
     elif [ "${MF_CRI_STATE_DIR_OWNED}" = "1" ]; then
-      safe_remove_dir "CRI state dir" "${norm_state_dir}" || had_unsafe=1
+      umount_under_dir "CRI state dir" "${norm_state_dir}" || had_remove_error=1
+      rc=0
+      safe_remove_dir "CRI state dir" "${norm_state_dir}" || rc=$?
+      if [ "${rc}" -eq 1 ]; then
+        had_unsafe=1
+      elif [ "${rc}" -ne 0 ]; then
+        had_remove_error=1
+      fi
     else
-      logger "CRI state dir ${norm_state_dir} is shared (OWNED=0); removing only recorded socket files"
+      logger "CRI state dir ${norm_state_dir} is shared (OWNED=0); unmounting only io.containerd.* subpaths and removing recorded socket files"
+      umount_under_dir "CRI state dir (io.containerd.*)" "${norm_state_dir}" "io.containerd." || had_remove_error=1
       if [ -n "${MF_CRI_SOCK}" ]; then
         local norm_sock=""
         if norm_sock="$(is_safe_clean_path "${MF_CRI_SOCK}")" && [ "$(dirname "${norm_sock}")" = "${norm_state_dir}" ]; then
-          safe_remove_file_under_dir "CRI socket" "${norm_state_dir}" "${norm_sock}" || had_unsafe=1
+          rc=0
+          safe_remove_file_under_dir "CRI socket" "${norm_state_dir}" "${norm_sock}" || rc=$?
+          if [ "${rc}" -eq 1 ]; then
+            had_unsafe=1
+          elif [ "${rc}" -ne 0 ]; then
+            had_remove_error=1
+          fi
           if [ "${SEALOS_CLEAN_DRY_RUN:-0}" = "1" ] || [ -e "${norm_sock}.ttrpc" ] || [ -S "${norm_sock}.ttrpc" ]; then
-            safe_remove_file_under_dir "CRI ttrpc socket" "${norm_state_dir}" "${norm_sock}.ttrpc" || had_unsafe=1
+            rc=0
+            safe_remove_file_under_dir "CRI ttrpc socket" "${norm_state_dir}" "${norm_sock}.ttrpc" || rc=$?
+            if [ "${rc}" -eq 1 ]; then
+              had_unsafe=1
+            elif [ "${rc}" -ne 0 ]; then
+              had_remove_error=1
+            fi
           fi
         else
           warn "Skip removing unsafe or out-of-dir CRI socket: ${MF_CRI_SOCK}"
@@ -578,7 +1216,13 @@ clean_from_manifest() {
       if [ -n "${MF_CRI_DEBUG_SOCK}" ]; then
         local norm_debug_sock=""
         if norm_debug_sock="$(is_safe_clean_path "${MF_CRI_DEBUG_SOCK}")" && [ "$(dirname "${norm_debug_sock}")" = "${norm_state_dir}" ]; then
-          safe_remove_file_under_dir "CRI debug socket" "${norm_state_dir}" "${norm_debug_sock}" || had_unsafe=1
+          rc=0
+          safe_remove_file_under_dir "CRI debug socket" "${norm_state_dir}" "${norm_debug_sock}" || rc=$?
+          if [ "${rc}" -eq 1 ]; then
+            had_unsafe=1
+          elif [ "${rc}" -ne 0 ]; then
+            had_remove_error=1
+          fi
         else
           warn "Skip removing unsafe or out-of-dir CRI debug socket: ${MF_CRI_DEBUG_SOCK}"
           had_unsafe=1
@@ -588,14 +1232,42 @@ clean_from_manifest() {
     fi
   fi
 
-  # 5. Clean CRI bin dir & optional dedicated parent dir
+  # 6. Unmount residual isolated mounts & clean CRI data dir
+  #    (OWNED=1 -> unmount + rm -rf; OWNED=0 -> preserve existing contents, rmdir only if empty)
+  local norm_data_dir=""
+  if [ -n "${MF_CRI_DATA_DIR}" ]; then
+    if ! norm_data_dir="$(is_safe_clean_path "${MF_CRI_DATA_DIR}")"; then
+      warn "Skip removing unsafe CRI storage dir from manifest: ${MF_CRI_DATA_DIR}"
+      had_unsafe=1
+    elif [ "${MF_CRI_DATA_DIR_OWNED}" = "1" ]; then
+      umount_under_dir "CRI storage dir" "${norm_data_dir}" || had_remove_error=1
+      rc=0
+      safe_remove_dir "CRI storage dir" "${norm_data_dir}" || rc=$?
+      if [ "${rc}" -eq 1 ]; then
+        had_unsafe=1
+      elif [ "${rc}" -ne 0 ]; then
+        had_remove_error=1
+      fi
+    else
+      warn "Preserving non-owned CRI storage dir (pre-existing contents detected at install time): ${norm_data_dir}"
+      safe_rmdir_if_empty "CRI storage dir" "${norm_data_dir}" || true
+    fi
+  fi
+
+  # 7. Clean CRI bin dir & optional dedicated parent dir
   local norm_bin_dir=""
   if [ -n "${MF_CRI_BIN_DIR}" ]; then
     if ! norm_bin_dir="$(is_safe_clean_path "${MF_CRI_BIN_DIR}")"; then
       warn "Skip removing unsafe CRI bin dir from manifest: ${MF_CRI_BIN_DIR}"
       had_unsafe=1
     elif [ "${MF_CRI_BIN_DIR_OWNED}" = "1" ]; then
-      safe_remove_dir "CRI bin dir" "${norm_bin_dir}" || had_unsafe=1
+      rc=0
+      safe_remove_dir "CRI bin dir" "${norm_bin_dir}" || rc=$?
+      if [ "${rc}" -eq 1 ]; then
+        had_unsafe=1
+      elif [ "${rc}" -ne 0 ]; then
+        had_remove_error=1
+      fi
     else
       logger "CRI bin dir ${norm_bin_dir} is shared (OWNED=0); removing only recorded binaries"
       local all_bin_files="${MF_CRI_BIN_FILES}"
@@ -618,7 +1290,13 @@ clean_from_manifest() {
             had_unsafe=1
             continue
           fi
-          safe_remove_file_under_dir "CRI binary file" "${norm_bin_dir}" "${norm_bin_dir}/${bin_name}" || had_unsafe=1
+          rc=0
+          safe_remove_file_under_dir "CRI binary file" "${norm_bin_dir}" "${norm_bin_dir}/${bin_name}" || rc=$?
+          if [ "${rc}" -eq 1 ]; then
+            had_unsafe=1
+          elif [ "${rc}" -ne 0 ]; then
+            had_remove_error=1
+          fi
         done
       fi
       safe_rmdir_if_empty "CRI bin dir" "${norm_bin_dir}" || true
@@ -631,19 +1309,26 @@ clean_from_manifest() {
       warn "Skip removing unsafe or non-dedicated CRI parent dir from manifest: ${MF_CRI_PARENT_DIR}"
       had_unsafe=1
     elif [ "${MF_CRI_PARENT_DIR_OWNED}" = "1" ] && [ "${MF_CRI_BIN_DIR_OWNED}" = "1" ]; then
-      safe_remove_dir "CRI dedicated parent dir" "${norm_parent}" || had_unsafe=1
+      rc=0
+      safe_remove_dir "CRI dedicated parent dir" "${norm_parent}" || rc=$?
+      if [ "${rc}" -eq 1 ]; then
+        had_unsafe=1
+      elif [ "${rc}" -ne 0 ]; then
+        had_remove_error=1
+      fi
     else
       safe_rmdir_if_empty "CRI dedicated parent dir" "${norm_parent}" || true
     fi
   fi
 
-  # 6. Clean optional ld.so.conf entry recorded in manifest
+  # 8. Clean optional ld.so.conf entry recorded in manifest
   if [ -n "${MF_CRI_LD_CONF}" ]; then
     cleanup_ld_conf_file "${MF_CRI_LD_CONF}" "${ld_conf_dir}" || had_unsafe=1
   fi
 
-  # 7. Remove manifest file (and empty parent dir) once cleanup finishes cleanly
-  if [ "${had_unsafe}" -eq 0 ]; then
+  # 9. Remove manifest file (and empty parent dir) ONLY when cleanup finishes
+  #    with zero unsafe entries and zero mount/directory removal errors.
+  if [ "${had_unsafe}" -eq 0 ] && [ "${had_remove_error}" -eq 0 ]; then
     if [ "${SEALOS_CLEAN_DRY_RUN:-0}" = "1" ]; then
       logger "[dry-run] would remove install manifest: ${manifest_path}"
     else
@@ -655,7 +1340,16 @@ clean_from_manifest() {
       fi
     fi
   else
-    warn "Install manifest ${manifest_path} was preserved because one or more entries failed safety validation."
+    if [ "${had_remove_error}" -ne 0 ]; then
+      warn "Install manifest ${manifest_path} was preserved because one or more mounts or directories failed to remove cleanly; retry cleanup after releasing busy resources."
+    fi
+    if [ "${had_unsafe}" -ne 0 ]; then
+      warn "Install manifest ${manifest_path} was preserved because one or more entries failed safety validation."
+    fi
+  fi
+
+  if [ "${had_remove_error}" -ne 0 ]; then
+    return 1
   fi
 
   return 0
@@ -669,20 +1363,52 @@ clean_legacy_fallback() {
   local cri_bin_dir="$5"
   local systemd_unit_dir="$6"
   local ld_conf_dir="$7"
+  local had_remove_error=0
+  local rc=0
 
   warn "Node install manifest ${manifest_path} not found; falling back to legacy environment-based cleanup with protected-path guards."
 
   # Strictly clean ONLY isolated sealos-containerd resources; never touch host
   # containerd.service, Docker, /etc/containerd, /var/lib/containerd, /run/containerd,
   # /usr/bin/*, or /etc/crictl.yaml.
+  cleanup_isolated_containers_via_crictl "${cri_bin_dir}" "${cri_sock}"
   cleanup_systemd_service "sealos-containerd.service" "${systemd_unit_dir}" || true
 
-  safe_remove_parent_dir_of_file "CRI config dir" "${cri_config}" || true
-  safe_remove_dir "CRI storage dir" "${storage}" || true
-  safe_remove_parent_dir_of_file "CRI state dir" "${cri_sock}" || true
-  clean_cri_bin_dir "${cri_bin_dir}" || true
+  local legacy_state_dir=""
+  local norm_legacy_sock=""
+  if norm_legacy_sock="$(normalize_clean_path "${cri_sock}" 2>/dev/null)"; then
+    legacy_state_dir="$(dirname "${norm_legacy_sock}")"
+  fi
+  cleanup_isolated_shims "${cri_bin_dir}" "${cri_sock}" "${legacy_state_dir}"
+
+  rc=0
+  safe_remove_parent_dir_of_file "CRI config dir" "${cri_config}" || rc=$?
+  [ "${rc}" -eq 2 ] && had_remove_error=1
+
+  if [ -n "${legacy_state_dir}" ] && is_safe_clean_path "${legacy_state_dir}" >/dev/null 2>&1; then
+    umount_under_dir "CRI state dir" "${legacy_state_dir}" || had_remove_error=1
+  fi
+  rc=0
+  safe_remove_parent_dir_of_file "CRI state dir" "${cri_sock}" || rc=$?
+  [ "${rc}" -eq 2 ] && had_remove_error=1
+
+  if is_safe_clean_path "${storage}" >/dev/null 2>&1; then
+    umount_under_dir "CRI storage dir" "${storage}" || had_remove_error=1
+  fi
+  rc=0
+  safe_remove_dir "CRI storage dir" "${storage}" || rc=$?
+  [ "${rc}" -eq 2 ] && had_remove_error=1
+
+  rc=0
+  clean_cri_bin_dir "${cri_bin_dir}" || rc=$?
+  [ "${rc}" -eq 2 ] && had_remove_error=1
 
   cleanup_ld_conf_file "${ld_conf_dir}/sealos-containerd.conf" "${ld_conf_dir}" || true
+
+  if [ "${had_remove_error}" -ne 0 ]; then
+    return 1
+  fi
+  return 0
 }
 
 main() {
@@ -724,13 +1450,19 @@ main() {
   local mf_rc=0
   load_install_manifest "${manifest_path}" || mf_rc=$?
 
+  local clean_rc=0
   if [ "${mf_rc}" -eq 0 ]; then
-    clean_from_manifest "${manifest_path}" "${storage}" "${cri_config}" "${cri_sock}" "${cri_bin_dir}" "${systemd_unit_dir}" "${ld_conf_dir}"
+    clean_from_manifest "${manifest_path}" "${storage}" "${cri_config}" "${cri_sock}" "${cri_bin_dir}" "${systemd_unit_dir}" "${ld_conf_dir}" || clean_rc=$?
   elif [ "${mf_rc}" -eq 2 ]; then
-    clean_legacy_fallback "${manifest_path}" "${storage}" "${cri_config}" "${cri_sock}" "${cri_bin_dir}" "${systemd_unit_dir}" "${ld_conf_dir}"
+    clean_legacy_fallback "${manifest_path}" "${storage}" "${cri_config}" "${cri_sock}" "${cri_bin_dir}" "${systemd_unit_dir}" "${ld_conf_dir}" || clean_rc=$?
   else
     warn "Refusing destructive directory cleanup because install manifest ${manifest_path} is corrupted or unsupported."
     return 1
+  fi
+
+  if [ "${clean_rc}" -ne 0 ]; then
+    warn "clean sealos-containerd completed with errors (exit=${clean_rc}); inspect warnings above and retry."
+    return "${clean_rc}"
   fi
 
   logger "clean sealos-containerd success"

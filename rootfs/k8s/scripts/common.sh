@@ -265,7 +265,7 @@ render_sealos_sysctl_conf() {
     error "Sysctl source config is not a readable regular file: ${src_conf}"
   fi
 
-  if [ -d "${dst_conf}" ] && [ ! -L "${dst_conf}" ]; then
+  if [ -d "${dst_conf}" ]; then
     error "Sysctl destination path is a directory: ${dst_conf}"
   fi
 
@@ -286,8 +286,8 @@ render_sealos_sysctl_conf() {
     trap 'cleanup_tmp; exit 130' INT
     trap 'cleanup_tmp; exit 143' TERM
 
-    mkdir -p "${dst_dir}"
-    tmp_file="$(mktemp "${dst_dir}/.90-sealos-k8s.conf.XXXXXX")"
+    mkdir -p "${dst_dir}" || exit 1
+    tmp_file="$(mktemp "${dst_dir}/.90-sealos-k8s.conf.XXXXXX")" || exit 1
 
     line=""
     {
@@ -295,7 +295,7 @@ render_sealos_sysctl_conf() {
         line="${line%$'\r'}"
         trimmed="$(_sysctl_trim "${line}")"
         if [ -z "${trimmed}" ] || [[ "${trimmed}" == \#* ]] || [[ "${trimmed}" == \;* ]] || [[ "${line}" != *=* ]]; then
-          printf '%s\n' "${line}"
+          printf '%s\n' "${line}" || exit 1
           continue
         fi
 
@@ -313,17 +313,17 @@ render_sealos_sysctl_conf() {
           fi
 
           if [[ "${host_val}" =~ ^[0-9]+$ ]] && _sysctl_uint_gt "${host_val}" "${target_val}"; then
-            printf '# %s = %s (skipped: host value %s > %s)\n' "${key}" "${target_val}" "${host_val}" "${target_val}"
+            printf '# %s = %s (skipped: host value %s > %s)\n' "${key}" "${target_val}" "${host_val}" "${target_val}" || exit 1
             continue
           fi
         fi
 
-        printf '%s\n' "${line}"
+        printf '%s\n' "${line}" || exit 1
       done <"${src_conf}"
-    } >"${tmp_file}"
+    } >"${tmp_file}" || exit 1
 
-    chmod 0644 "${tmp_file}"
-    mv -f "${tmp_file}" "${dst_conf}"
+    chmod 0644 "${tmp_file}" || exit 1
+    mv -f "${tmp_file}" "${dst_conf}" || exit 1
     tmp_file=""
   )
 }

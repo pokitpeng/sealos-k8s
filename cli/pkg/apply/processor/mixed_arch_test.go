@@ -2325,3 +2325,212 @@ func TestInstallProcessorInspectMissingTriggersPlatformPullFallback(t *testing.T
 		}
 	})
 }
+
+func TestInstallProcessorPreProcessRollbackRestoresSpecImage(t *testing.T) {
+	k8s134 := "ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.34.13"
+	k8s135 := "ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.35.12"
+	k8s136 := "ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.36.8"
+	k8s135AMD := "ghcr.io/pokitpeng/sealos-k8s/kubernetes@sha256:13500000amd64"
+	k8s135ARM := "ghcr.io/pokitpeng/sealos-k8s/kubernetes@sha256:13500000arm64"
+	calicoImg := "example.com/calico:v3.29.0"
+
+	newCurrentCluster := func(kubeVer, imgName string, extraImages ...string) *v2.Cluster {
+		imgs := append(v2.ImageList{imgName}, extraImages...)
+		c := &v2.Cluster{
+			Spec: v2.ClusterSpec{
+				Image: imgs,
+				Hosts: []v2.Host{
+					{IPS: []string{"10.0.0.1:22"}, Roles: []string{v2.MASTER}},
+					{IPS: []string{"10.0.0.2:22"}, Roles: []string{v2.NODE}},
+				},
+			},
+			Status: v2.ClusterStatus{
+				Mounts: []v2.MountImage{
+					{
+						Name:       "curr-rootfs-amd64",
+						Type:       v2.RootfsImage,
+						ImageName:  imgName,
+						Arch:       "amd64",
+						MountPoint: "/mnt/curr-amd64",
+						Labels:     map[string]string{v2.ImageKubeVersionKey: kubeVer},
+					},
+					{
+						Name:       "curr-rootfs-arm64",
+						Type:       v2.RootfsImage,
+						ImageName:  imgName,
+						Arch:       "arm64",
+						MountPoint: "/mnt/curr-arm64",
+						Labels:     map[string]string{v2.ImageKubeVersionKey: kubeVer},
+					},
+				},
+			},
+		}
+		c.Name = "spec-image-rollback-test"
+		return c
+	}
+
+	t.Run("reject_minor_skip_v134_to_v136_restores_spec_image", func(t *testing.T) {
+		current := newCurrentCluster("v1.34.13", k8s134, calicoImg)
+		// Simulate pkg/apply/run.go mutating ClusterDesired.Spec.Image before InstallProcessor runs.
+		desired := current.DeepCopy()
+		desired.SetNewImages([]string{k8s136})
+
+		mock := &multiArchMockBuildah{
+			inspectOutByRef: map[string]*buildah.InspectOutput{
+				k8s136: makeRootfsInspectOutput("v1.36.8", "amd64"),
+			},
+		}
+		ip := &InstallProcessor{
+			maintenanceContext: context.Background(),
+			ClusterFile:        &stubClusterFile{cluster: current},
+			Buildah:            mock,
+			NewImages:          []string{k8s136},
+		}
+
+		err := ip.PreProcess(desired)
+		if err == nil || !strings.Contains(err.Error(), "more than one minor") {
+			t.Fatalf("expected minor-skip error, got %v", err)
+		}
+		for _, img := range desired.Spec.Image {
+			if img == k8s136 {
+				t.Fatalf("rejected image %s leaked into desired.Spec.Image: %v", k8s136, desired.Spec.Image)
+			}
+		}
+		if !reflect.DeepEqual(desired.Spec.Image, current.Spec.Image) {
+			t.Fatalf("desired.Spec.Image = %v, want %v", desired.Spec.Image, current.Spec.Image)
+		}
+		if len(ip.NewMounts) != 0 {
+			t.Fatalf("expected empty NewMounts on rollback, got %+v", ip.NewMounts)
+		}
+		if len(desired.Status.Mounts) != 2 {
+			t.Fatalf("expected original 2 mounts preserved, got %+v", desired.Status.Mounts)
+		}
+	})
+
+	t.Run("reject_downgrade_v136_to_v135_restores_spec_image", func(t *testing.T) {
+		current := newCurrentCluster("v1.36.8", k8s136)
+		desired := current.DeepCopy()
+		desired.SetNewImages([]string{k8s135})
+
+		mock := &multiArchMockBuildah{
+			inspectOutByRef: map[string]*buildah.InspectOutput{
+				k8s135: makeRootfsInspectOutput("v1.35.12", "amd64"),
+			},
+		}
+		ip := &InstallProcessor{
+			maintenanceContext: context.Background(),
+			ClusterFile:        &stubClusterFile{cluster: current},
+			Buildah:            mock,
+			NewImages:          []string{k8s135},
+		}
+
+		err := ip.PreProcess(desired)
+		if err == nil || !strings.Contains(err.Error(), "older version") {
+			t.Fatalf("expected downgrade error, got %v", err)
+		}
+		for _, img := range desired.Spec.Image {
+			if img == k8s135 {
+				t.Fatalf("rejected downgrade image %s leaked into desired.Spec.Image: %v", k8s135, desired.Spec.Image)
+			}
+		}
+		if !reflect.DeepEqual(desired.Spec.Image, current.Spec.Image) {
+			t.Fatalf("desired.Spec.Image = %v, want %v", desired.Spec.Image, current.Spec.Image)
+		}
+	})
+
+	t.Run("success_path_keeps_new_image_in_desired_spec_image", func(t *testing.T) {
+		current := newCurrentCluster("v1.34.13", k8s134)
+		desired := current.DeepCopy()
+		desired.SetNewImages([]string{k8s135})
+
+		mock := &multiArchMockBuildah{
+			digestByImgArch: map[string]string{
+				k8s135 + "|amd64": k8s135AMD,
+				k8s135 + "|arm64": k8s135ARM,
+			},
+			inspectOutByRef: map[string]*buildah.InspectOutput{
+				k8s135:    makeRootfsInspectOutput("v1.35.12", "amd64"),
+				k8s135AMD: makeRootfsInspectOutput("v1.35.12", "amd64"),
+				k8s135ARM: makeRootfsInspectOutput("v1.35.12", "arm64"),
+			},
+		}
+		ip := &InstallProcessor{
+			maintenanceContext: context.Background(),
+			ClusterFile:        &stubClusterFile{cluster: current},
+			Buildah:            mock,
+			NewImages:          []string{k8s135},
+			detectHostsArchFn: func(_ *v2.Cluster, _ []string) (map[string]string, []string, error) {
+				return map[string]string{"10.0.0.1:22": "amd64", "10.0.0.2:22": "arm64"}, []string{"amd64", "arm64"}, nil
+			},
+		}
+
+		if err := ip.PreProcess(desired); err != nil {
+			t.Fatalf("PreProcess failed on valid upgrade: %v", err)
+		}
+		wantDesired := v2.ImageList{k8s134, k8s135}
+		if !reflect.DeepEqual(desired.Spec.Image, wantDesired) {
+			t.Fatalf("desired.Spec.Image = %v, want %v", desired.Spec.Image, wantDesired)
+		}
+		if !reflect.DeepEqual(current.Spec.Image, v2.ImageList{k8s134}) {
+			t.Fatalf("current.Spec.Image must remain untouched, got %v", current.Spec.Image)
+		}
+	})
+}
+
+func TestInspectOrPullImageForArchsPropagatesPullError(t *testing.T) {
+	img := "ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.35.12"
+	imgAMD := "ghcr.io/pokitpeng/sealos-k8s/kubernetes@sha256:13500000amd64"
+	imgARM := "ghcr.io/pokitpeng/sealos-k8s/kubernetes@sha256:13500000arm64"
+
+	t.Run("single_arch_host_pull_error_propagated", func(t *testing.T) {
+		authErr := errors.New("unauthorized: authentication required")
+		mock := &multiArchMockBuildah{
+			inspectErrByRef: map[string]error{
+				img: errors.New("image not found locally"),
+			},
+			pullErrByRef: map[string]error{
+				img: authErr,
+			},
+		}
+		_, err := inspectOrPullImageForArchs(mock, img, []string{runtime.GOARCH})
+		if err == nil {
+			t.Fatalf("expected error, got nil")
+		}
+		if !errors.Is(err, authErr) {
+			t.Fatalf("expected wrapped pullErr %v, got %v", authErr, err)
+		}
+		if !strings.Contains(err.Error(), "unauthorized: authentication required") || !strings.Contains(err.Error(), "image not found locally") {
+			t.Fatalf("error %q should include both pull error and local inspect context", err.Error())
+		}
+	})
+
+	t.Run("multi_arch_pull_error_propagated", func(t *testing.T) {
+		tlsErr := errors.New("x509: certificate signed by unknown authority")
+		mock := &multiArchMockBuildah{
+			digestByImgArch: map[string]string{
+				img + "|amd64": imgAMD,
+				img + "|arm64": imgARM,
+			},
+			inspectErrByRef: map[string]error{
+				img:    errors.New("image not found locally"),
+				imgAMD: errors.New("image not found locally"),
+				imgARM: errors.New("image not found locally"),
+			},
+			pullErrByRef: map[string]error{
+				imgAMD: tlsErr,
+				imgARM: tlsErr,
+				img:    tlsErr,
+			},
+		}
+		_, err := inspectOrPullImageForArchs(mock, img, []string{"amd64", "arm64"})
+		if err == nil {
+			t.Fatalf("expected error, got nil")
+		}
+		if !errors.Is(err, tlsErr) {
+			t.Fatalf("expected wrapped pullErr %v, got %v", tlsErr, err)
+		}
+		if !strings.Contains(err.Error(), "x509: certificate signed by unknown authority") {
+			t.Fatalf("error %q missing TLS pull error", err.Error())
+		}
+	})
+}

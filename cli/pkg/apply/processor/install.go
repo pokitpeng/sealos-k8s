@@ -15,8 +15,9 @@
 // Modified Notice (sealos-k8s, 2027-01-01):
 // - Enabled mixed-arch RootfsImage upgrades (keeping PatchImage blocked on
 //   mixed-arch clusters) with pre-pull semver validation, fail-closed node
-//   architecture probing, per-arch digest mounting with rollback, env
-//   preservation, and best-effort cleanup of replaced rootfs containers.
+//   architecture probing, per-arch digest mounting with top-level PreProcess
+//   rollback (including Spec.Image restoration), allowlisted env preservation,
+//   and best-effort cleanup of replaced rootfs containers.
 
 package processor
 
@@ -337,11 +338,17 @@ func inspectOrPullImageForArchs(bdah buildah.Interface, image string, clusterArc
 		return oci, nil
 	}
 
+	var lastPullErr error
 	if len(clusterArchs) == 1 && clusterArchs[0] == goruntime.GOARCH {
 		if pullErr := bdah.Pull([]string{image}, buildah.WithPullPolicyOption(buildah.PullIfMissing.String())); pullErr == nil {
 			if retryOCI, retryErr := inspectImageForArchs(bdah, image, clusterArchs); retryErr == nil {
 				return retryOCI, nil
 			}
+		} else {
+			lastPullErr = pullErr
+		}
+		if lastPullErr != nil {
+			return nil, fmt.Errorf("failed to pull image %s after local inspect failed (%v): %w", image, err, lastPullErr)
 		}
 		return nil, err
 	}
@@ -361,6 +368,8 @@ func inspectOrPullImageForArchs(bdah buildah.Interface, image string, clusterArc
 				if retryOCI, retryErr := inspectImageForArchs(bdah, image, clusterArchs); retryErr == nil {
 					return retryOCI, nil
 				}
+			} else {
+				lastPullErr = pullErr
 			}
 		}
 	}
@@ -373,6 +382,11 @@ func inspectOrPullImageForArchs(bdah buildah.Interface, image string, clusterArc
 		if retryOCI, retryErr := inspectImageForArchs(bdah, image, clusterArchs); retryErr == nil {
 			return retryOCI, nil
 		}
+	} else {
+		lastPullErr = pullErr
+	}
+	if lastPullErr != nil {
+		return nil, fmt.Errorf("failed to pull image %s after local inspect failed (%v): %w", image, err, lastPullErr)
 	}
 	return nil, err
 }
@@ -503,6 +517,34 @@ func mountRootfsImageForArchs(
 
 func (c *InstallProcessor) PreProcess(cluster *v2.Cluster) error {
 	logger.Info("Executing PreProcess Pipeline in InstallProcessor")
+
+	origMounts := append([]v2.MountImage(nil), cluster.Status.Mounts...)
+	var rollbackSpecImage v2.ImageList
+	if c.ClusterFile != nil && c.ClusterFile.GetCluster() != nil && c.ClusterFile.GetCluster() != cluster {
+		rollbackSpecImage = append(v2.ImageList(nil), c.ClusterFile.GetCluster().Spec.Image...)
+	} else {
+		rollbackSpecImage = append(v2.ImageList(nil), cluster.Spec.Image...)
+	}
+	origNewMountsLen := len(c.NewMounts)
+	committed := false
+	defer func() {
+		if committed {
+			return
+		}
+		if c.Buildah != nil {
+			for _, m := range c.NewMounts[origNewMountsLen:] {
+				if m.Name != "" {
+					if delErr := c.Buildah.Delete(m.Name); delErr != nil {
+						logger.Warn("failed to cleanup container %s after PreProcess rollback: %v", m.Name, delErr)
+					}
+				}
+			}
+		}
+		c.NewMounts = c.NewMounts[:origNewMountsLen]
+		cluster.Status.Mounts = origMounts
+		cluster.Spec.Image = rollbackSpecImage
+	}()
+
 	clusterArchs := c.resolveClusterArchs(cluster)
 	c.clusterArchs = clusterArchs
 
@@ -596,26 +638,6 @@ func (c *InstallProcessor) PreProcess(cluster *v2.Cluster) error {
 		mounts = append(mounts, cluster.Status.Mounts[index])
 	}
 	cluster.Status.Mounts = mounts
-
-	origMounts := append([]v2.MountImage(nil), cluster.Status.Mounts...)
-	origSpecImages := append([]string(nil), cluster.Spec.Image...)
-	origNewMountsLen := len(c.NewMounts)
-	committed := false
-	defer func() {
-		if committed {
-			return
-		}
-		for _, m := range c.NewMounts[origNewMountsLen:] {
-			if m.Name != "" {
-				if delErr := c.Buildah.Delete(m.Name); delErr != nil {
-					logger.Warn("failed to cleanup container %s after PreProcess rollback: %v", m.Name, delErr)
-				}
-			}
-		}
-		c.NewMounts = c.NewMounts[:origNewMountsLen]
-		cluster.Status.Mounts = origMounts
-		cluster.Spec.Image = origSpecImages
-	}()
 
 	for _, img := range c.NewImages {
 		imgType := imageTypeByName[img]

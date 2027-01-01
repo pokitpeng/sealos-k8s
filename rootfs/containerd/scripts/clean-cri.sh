@@ -12,10 +12,12 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-cd "$(dirname "$0")" >/dev/null 2>&1 || exit
+cd "$(dirname "$0")" >/dev/null 2>&1 || exit 1
 source common.sh
 storage=${1:-${criData:-/var/lib/sealos-containerd}}
 
-bash clean-containerd.sh "${storage}"
+if ! bash clean-containerd.sh "${storage}"; then
+  error "====clean containerd failed!===="
+fi
 
 logger "clean sealos-containerd cri success"

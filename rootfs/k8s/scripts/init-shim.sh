@@ -20,9 +20,36 @@ set -euo pipefail
 
 cd "$(dirname "$0")" >/dev/null 2>&1 || exit 1
 source common.sh
+normalize_shim_abs_path() {
+  local p="$1"
+  if [[ "${p}" == *$'\n'* || "${p}" == *$'\r'* ]]; then
+    return 1
+  fi
+  p="${p#"${p%%[![:space:]]*}"}"
+  p="${p%"${p##*[![:space:]]}"}"
+  if [ -z "${p}" ] || [[ "${p}" != /* ]] || [[ "/${p}/" == *"/../"* ]]; then
+    return 1
+  fi
+  while [[ "${p}" == *"//"* ]]; do
+    p="${p//\/\//\/}"
+  done
+  while [[ "${p}" == *"/./"* ]]; do
+    p="${p//\/.\//\/}"
+  done
+  if [[ "${p}" == */. ]]; then
+    p="${p%/.}"
+    [ -z "${p}" ] && p="/"
+  fi
+  while [ "${#p}" -gt 1 ] && [[ "${p}" == */ ]]; do
+    p="${p%/}"
+  done
+  printf '%s\n' "${p}"
+}
+
 readonly BIN_DIR=${BIN_DIR:-/usr/bin}
-readonly CRI_CONFIG=${SEALOS_SYS_CRI_CONFIG:-/etc/sealos-containerd/config.toml}
-readonly CRI_CONFIG_DIR=$(dirname "${CRI_CONFIG}")
+CRI_CONFIG="$(normalize_shim_abs_path "${SEALOS_SYS_CRI_CONFIG:-/etc/sealos-containerd/config.toml}")" || error "Invalid SEALOS_SYS_CRI_CONFIG path"
+CRI_CONFIG_DIR="$(dirname "${CRI_CONFIG}")"
+readonly CRI_CONFIG CRI_CONFIG_DIR
 readonly SHIM_SOCK_RAW=${SEALOS_SYS_IMAGE_ENDPOINT:-/var/run/image-cri-shim.sock}
 readonly SHIM_SOCK=${SHIM_SOCK_RAW#unix://}
 

@@ -19,7 +19,10 @@
 1. **独立的进程与 `PATH` 隔离**：`sealos-containerd.service` 启动时显式传入 `--config /etc/sealos-containerd/config.toml`，并在 Unit 内前置 `Environment="PATH=/opt/sealos-cri/bin:..."`，避免拉起宿主机旧版 `/usr/bin/runc` 或 `containerd-shim-runc-v2`。
 2. **CLI 与 `sealctl` 显式透传**：`sealos` 优先读取 rootfs 内置的 `SEALOS_SYS_CRI_ENDPOINT` 与 `SEALOS_SYS_CRI_CONFIG`，在探测 `cgroup-driver` 时向 `sealctl cri cgroup-driver --short` 显式透传 `--socket-path` 与 `--config`（缺失时 Fail-Closed，绝不静默回退读取宿主机 `/etc/containerd/config.toml`）；`image-cri-shim` 与 `kubelet` 直接对接隔离 socket。
 3. **精准冲突预检**：前置检查不再拦截宿主机存量 `docker`、`containerd.io`、`/var/run/docker.sock`；仅精准拦截 `sealos-containerd` / 旧 `kubelet` 残留、关键端口占用及与宿主机路由/Docker 网桥冲突的 CIDR 网段。
-4. **无损 `sealos reset`**：卸载集群时通过 `--cri-socket unix:///run/sealos-containerd/containerd.sock` 执行 `kubeadm reset`，随后仅清理 `sealos-containerd.service`、`/etc/sealos-containerd`、`${criData}`、`/run/sealos-containerd` 与 `/opt/sealos-cri`，**绝不触碰**宿主机 Docker、系统 `containerd.service`、`/etc/crictl.yaml` 以及系统 `/usr/bin/conntrack`。
+4. **无损 `sealos reset` 与节点本地 Install Manifest**：卸载集群时通过 `--cri-socket unix:///run/sealos-containerd/containerd.sock` 执行 `kubeadm reset`，随后由 `clean-containerd.sh` 以节点本地安装清单为唯一事实源执行隔离清理，**绝不触碰**宿主机 Docker、系统 `containerd.service`、`/etc/crictl.yaml` 以及系统 `/usr/bin/conntrack`：
+   - **部署期所有权落盘（`/var/lib/sealos-k8s/cri-install.manifest`）**：`init-containerd.sh` 在创建或写入任何目标目录**之前**先判定各目录所有权，并以纯数据 `KEY=VALUE`（`SCHEMA_VERSION=1`，目录权限 `0700`、文件权限 `0600`，`mktemp` + `mv -f` 原子落盘）记录实际安装的二进制目录与精确文件清单（`CRI_BIN_FILES`）、专用父目录、配置目录（`config.toml`、`crictl.yaml`、`certs.d/<domain>:<port>/hosts.toml`）、数据目录（`criData`）、State/Socket 目录及 `OWNED` 标记（`1` 表示部署前目录不存在/完全为空或属于幂等重试；`0` 表示部署前宿主机该目录已有存量文件）。
+   - **防路径漂移与命令注入免疫**：卸载期 `clean-containerd.sh` 严禁通过 `source`/`eval` 解析 manifest，仅以纯 Bash 逐行白名单读取。当外部传入的 `criData` 或 `SEALOS_SYS_CRI_*` 与节点本地 manifest 不一致（例如换机操作、手工清理或误传 `--env`）时，输出明确 `WARN` 并**忽略外部漂移路径**，严格按节点本地 manifest 清理；所有清理目标同时叠加词法规范化、`..` 路径穿越拦截、`realpath -m` 符号链接解析与系统关键目录黑名单（含 `/etc/systemd`、`/opt/cni`、`/etc/cni`、`/var/lib/cni`、`/var/lib/docker`、`/var/lib/containerd` 等）双保险。
+   - **`OWNED=0` 精确文件级清理**：对于 `OWNED=1` 的隔离专用目录执行安全 `rm -rf`；对于 `OWNED=0` 的共享目录**严禁 `rm -rf` 整个目录**，仅精确删除 manifest 中登记的本脚本写入文件（如 `CRI_BIN_FILES`、`config.toml`、`crictl.yaml`、`hosts.toml`、socket 文件），并在子目录已清空时尝试 `rmdir`，完整保留宿主机原有业务文件；清理完成后删除 manifest（旧集群无 manifest 时平滑回退至环境变量 + 黑名单守卫逻辑）。
 
 ---
 

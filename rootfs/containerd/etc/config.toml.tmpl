@@ -1,3 +1,5 @@
+{{- $criDataRaw := default "" .criData | trim -}}
+{{- $criData := default "/var/lib/sealos-containerd" $criDataRaw | clean -}}
 {{- $criSockRaw := default "" .SEALOS_SYS_CRI_ENDPOINT | trim | trimPrefix "unix://" | trim -}}
 {{- $criSock := default "/run/sealos-containerd/containerd.sock" $criSockRaw | clean -}}
 {{- $criStateDir := dir $criSock -}}
@@ -6,7 +8,7 @@
 {{- $criConfigDir := dir $criConfig -}}
 # Adapted from labring-actions/runtime (Apache-2.0) for isolated sealos-containerd 2.x (config version = 3).
 version = 3
-root = "{{ .criData }}"
+root = "{{ $criData }}"
 state = "{{ $criStateDir }}"
 oom_score = 0
 

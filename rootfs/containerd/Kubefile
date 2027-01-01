@@ -1,7 +1,7 @@
 # Adapted from labring-actions/runtime (Apache-2.0) for sealos-k8s (isolated sealos-containerd 2.x + cgroup v2).
 FROM scratch
 LABEL org.opencontainers.image.source="https://github.com/pokitpeng/sealos-k8s" \
-      init="init-cri.sh \$registryDomain \$registryPort && bash init.sh" \
+      init="init-cri.sh \$registryDomain \$registryPort \$criData && bash init.sh" \
       clean="clean.sh && bash clean-cri.sh \$criData" \
       check="check.sh \$registryData \$registryPort" \
       init-registry="init-registry.sh \$registryData \$registryConfig" \

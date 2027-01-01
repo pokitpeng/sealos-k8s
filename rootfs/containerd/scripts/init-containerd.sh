@@ -13,7 +13,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# Modified for sealos-k8s: isolated sealos-containerd 2.x static binaries + runc + certs.d Basic Auth.
+# Modified for sealos-k8s: isolated sealos-containerd 2.x static binaries + runc + certs.d Basic Auth,
+# and node-local install manifest with directory ownership tracking for non-destructive uninstall.
 
 set -euo pipefail
 
@@ -22,14 +23,16 @@ source common.sh
 
 normalize_abs_path() {
   local p="$1"
-  p="${p#"${p%%[![:space:]]*}"}"
-  p="${p%"${p##*[![:space:]]}"}"
-  if [ -z "${p}" ]; then
+  if [[ "${p}" == *$'\n'* || "${p}" == *$'\r'* ]]; then
     return 1
   fi
-  if command -v realpath >/dev/null 2>&1 && realpath -ms -- "${p}" >/dev/null 2>&1; then
-    realpath -ms -- "${p}"
-    return 0
+  p="${p#"${p%%[![:space:]]*}"}"
+  p="${p%"${p##*[![:space:]]}"}"
+  if [ -z "${p}" ] || [[ "${p}" != /* ]]; then
+    return 1
+  fi
+  if [[ "/${p}/" == *"/../"* ]]; then
+    return 1
   fi
   while [[ "${p}" == *"//"* ]]; do
     p="${p//\/\//\/}"
@@ -44,46 +47,252 @@ normalize_abs_path() {
   while [ "${#p}" -gt 1 ] && [[ "${p}" == */ ]]; do
     p="${p%/}"
   done
+  if [ -z "${p}" ] || [[ "${p}" != /* ]]; then
+    return 1
+  fi
   printf '%s\n' "${p}"
+}
+
+validate_no_newline() {
+  local v="$1"
+  if [[ "${v}" == *$'\n'* || "${v}" == *$'\r'* ]]; then
+    return 1
+  fi
+  return 0
+}
+
+is_valid_bin_basename() {
+  local name="$1"
+  [ -n "${name}" ] || return 1
+  [ "${name}" != "." ] && [ "${name}" != ".." ] || return 1
+  [[ "${name}" =~ ^[a-zA-Z0-9._+-]+$ ]]
+}
+
+resolve_dedicated_cri_parent_dir() {
+  local bin_dir="$1"
+  local parent_dir=""
+  parent_dir="$(dirname "${bin_dir}")"
+  local base_bin=""
+  local base_parent=""
+  base_bin="$(basename "${bin_dir}")"
+  base_parent="$(basename "${parent_dir}")"
+  if [ "${parent_dir}" = "/opt/sealos-cri" ] || { [ "${base_bin}" = "bin" ] && [[ "${base_parent}" == *sealos-cri* || "${base_parent}" == *sealos-containerd* ]]; }; then
+    printf '%s\n' "${parent_dir}"
+  fi
+}
+
+is_dir_empty() {
+  local dir="$1"
+  [ -d "${dir}" ] || return 1
+  local entry=""
+  entry="$(find "${dir}" -mindepth 1 -maxdepth 1 -print -quit 2>/dev/null || true)"
+  [ -z "${entry}" ]
+}
+
+# Previous manifest values (populated safely without source/eval for retry idempotency)
+PREV_MANIFEST_VALID=0
+PREV_CRI_BIN_DIR=""
+PREV_CRI_BIN_DIR_OWNED=0
+PREV_CRI_BIN_FILES=""
+PREV_CRI_PARENT_DIR=""
+PREV_CRI_PARENT_DIR_OWNED=0
+PREV_CRI_CONFIG_DIR=""
+PREV_CRI_CONFIG_DIR_OWNED=0
+PREV_CRI_DATA_DIR=""
+PREV_CRI_DATA_DIR_OWNED=0
+PREV_CRI_STATE_DIR=""
+PREV_CRI_STATE_DIR_OWNED=0
+
+load_existing_manifest() {
+  local manifest_path="$1"
+  [ -f "${manifest_path}" ] && [ ! -L "${manifest_path}" ] || return 0
+
+  local schema_version=""
+  local line=""
+  local key=""
+  local val=""
+  local extra_bin_files=""
+
+  while IFS= read -r line || [ -n "${line}" ]; do
+    line="${line%$'\r'}"
+    [ -z "${line}" ] && continue
+    [[ "${line}" == \#* ]] && continue
+    [[ "${line}" == *=* ]] || continue
+    key="${line%%=*}"
+    val="${line#*=}"
+    case "${key}" in
+      SCHEMA_VERSION) schema_version="${val}" ;;
+      CRI_BIN_DIR) PREV_CRI_BIN_DIR="${val}" ;;
+      CRI_BIN_DIR_OWNED) PREV_CRI_BIN_DIR_OWNED="${val}" ;;
+      CRI_BIN_FILES) PREV_CRI_BIN_FILES="${val}" ;;
+      CRI_BIN_FILE)
+        if [ -n "${val}" ]; then
+          if [ -n "${extra_bin_files}" ]; then
+            extra_bin_files="${extra_bin_files},${val}"
+          else
+            extra_bin_files="${val}"
+          fi
+        fi
+        ;;
+      CRI_PARENT_DIR) PREV_CRI_PARENT_DIR="${val}" ;;
+      CRI_PARENT_DIR_OWNED) PREV_CRI_PARENT_DIR_OWNED="${val}" ;;
+      CRI_CONFIG_DIR) PREV_CRI_CONFIG_DIR="${val}" ;;
+      CRI_CONFIG_DIR_OWNED) PREV_CRI_CONFIG_DIR_OWNED="${val}" ;;
+      CRI_DATA_DIR) PREV_CRI_DATA_DIR="${val}" ;;
+      CRI_DATA_DIR_OWNED) PREV_CRI_DATA_DIR_OWNED="${val}" ;;
+      CRI_STATE_DIR) PREV_CRI_STATE_DIR="${val}" ;;
+      CRI_STATE_DIR_OWNED) PREV_CRI_STATE_DIR_OWNED="${val}" ;;
+      *) ;;
+    esac
+  done <"${manifest_path}"
+
+  if [ "${schema_version}" != "1" ]; then
+    PREV_MANIFEST_VALID=0
+    return 0
+  fi
+
+  if [ -n "${extra_bin_files}" ]; then
+    if [ -n "${PREV_CRI_BIN_FILES}" ]; then
+      PREV_CRI_BIN_FILES="${PREV_CRI_BIN_FILES},${extra_bin_files}"
+    else
+      PREV_CRI_BIN_FILES="${extra_bin_files}"
+    fi
+  fi
+
+  PREV_MANIFEST_VALID=1
+}
+
+determine_dir_ownership() {
+  local target_dir="$1"
+  local prev_dir="$2"
+  local prev_owned="$3"
+
+  if [ -z "${target_dir}" ]; then
+    printf '0\n'
+    return 0
+  fi
+
+  # Directory does not exist yet -> owned by this installer
+  if [ ! -e "${target_dir}" ] && [ ! -L "${target_dir}" ]; then
+    printf '1\n'
+    return 0
+  fi
+
+  # Existing real directory that is completely empty -> owned by this installer
+  if [ -d "${target_dir}" ] && [ ! -L "${target_dir}" ] && is_dir_empty "${target_dir}"; then
+    printf '1\n'
+    return 0
+  fi
+
+  # Non-empty existing directory -> preserve OWNED=1 only on retry/re-run matching prior manifest
+  if [ "${PREV_MANIFEST_VALID}" = "1" ] && [ "${prev_owned}" = "1" ] && [ -n "${prev_dir}" ]; then
+    local prev_norm=""
+    if prev_norm="$(normalize_abs_path "${prev_dir}" 2>/dev/null)" && [ "${prev_norm}" = "${target_dir}" ]; then
+      printf '1\n'
+      return 0
+    fi
+  fi
+
+  printf '0\n'
+}
+
+INSTALLED_BIN_FILES=()
+
+record_installed_bin() {
+  local bin_name="$1"
+  if ! is_valid_bin_basename "${bin_name}"; then
+    warn "Skipping unexpected binary filename in manifest tracking: ${bin_name}"
+    return 0
+  fi
+  local existing=""
+  for existing in "${INSTALLED_BIN_FILES[@]+"${INSTALLED_BIN_FILES[@]}"}"; do
+    if [ "${existing}" = "${bin_name}" ]; then
+      return 0
+    fi
+  done
+  INSTALLED_BIN_FILES+=("${bin_name}")
+}
+
+format_installed_bin_files() {
+  if [ "${#INSTALLED_BIN_FILES[@]}" -eq 0 ]; then
+    printf '\n'
+    return 0
+  fi
+  local sorted=""
+  sorted="$(printf '%s\n' "${INSTALLED_BIN_FILES[@]}" | LC_ALL=C sort -u | paste -sd ',' -)"
+  printf '%s\n' "${sorted}"
 }
 
 registry_domain=${1:-${registryDomain:-sealos.hub}}
 registry_port=${2:-${registryPort:-5000}}
-CRI_BIN_DIR="$(normalize_abs_path "${SEALOS_SYS_CRI_BIN_DIR:-/opt/sealos-cri/bin}")"
-CRI_CONFIG="$(normalize_abs_path "${SEALOS_SYS_CRI_CONFIG:-/etc/sealos-containerd/config.toml}")"
+cri_data_raw=${3:-${criData:-/var/lib/sealos-containerd}}
+
+validate_no_newline "${registry_domain}" || error "Invalid registry domain (contains newline)"
+validate_no_newline "${registry_port}" || error "Invalid registry port (contains newline)"
+if [[ "${registry_domain}" == */* || "${registry_domain}" == *".."* ]]; then
+  error "Invalid registry domain: ${registry_domain}"
+fi
+if [[ "${registry_port}" == */* || "${registry_port}" == *".."* ]]; then
+  error "Invalid registry port: ${registry_port}"
+fi
+
+CRI_BIN_DIR="$(normalize_abs_path "${SEALOS_SYS_CRI_BIN_DIR:-/opt/sealos-cri/bin}")" || error "Invalid SEALOS_SYS_CRI_BIN_DIR path"
+CRI_PARENT_DIR="$(resolve_dedicated_cri_parent_dir "${CRI_BIN_DIR}")"
+CRI_CONFIG="$(normalize_abs_path "${SEALOS_SYS_CRI_CONFIG:-/etc/sealos-containerd/config.toml}")" || error "Invalid SEALOS_SYS_CRI_CONFIG path"
 CRI_CONFIG_DIR="$(dirname "${CRI_CONFIG}")"
+CRI_CRICTL_FILE="$(normalize_abs_path "${CRI_CONFIG_DIR%/}/crictl.yaml")" || error "Invalid CRI crictl.yaml path"
+CRI_DATA_DIR="$(normalize_abs_path "${cri_data_raw}")" || error "Invalid criData path: ${cri_data_raw}"
 CRI_SOCK_RAW="${SEALOS_SYS_CRI_ENDPOINT:-/run/sealos-containerd/containerd.sock}"
+validate_no_newline "${CRI_SOCK_RAW}" || error "Invalid SEALOS_SYS_CRI_ENDPOINT (contains newline)"
 CRI_SOCK_RAW="${CRI_SOCK_RAW#"${CRI_SOCK_RAW%%[![:space:]]*}"}"
 CRI_SOCK_RAW="${CRI_SOCK_RAW%"${CRI_SOCK_RAW##*[![:space:]]}"}"
 CRI_SOCK_RAW="${CRI_SOCK_RAW#unix://}"
 if [ -z "${CRI_SOCK_RAW}" ]; then
   CRI_SOCK_RAW="/run/sealos-containerd/containerd.sock"
 fi
-CRI_SOCK="$(normalize_abs_path "${CRI_SOCK_RAW}")"
+CRI_SOCK="$(normalize_abs_path "${CRI_SOCK_RAW}")" || error "Invalid SEALOS_SYS_CRI_ENDPOINT path"
 CRI_STATE_DIR="$(dirname "${CRI_SOCK}")"
-CRI_DEBUG_SOCK="${CRI_STATE_DIR%/}/containerd-debug.sock"
-CRI_CERTS_DIR="${CRI_CONFIG_DIR%/}/certs.d"
-readonly CRI_BIN_DIR CRI_CONFIG CRI_CONFIG_DIR CRI_SOCK_RAW CRI_SOCK CRI_STATE_DIR CRI_DEBUG_SOCK CRI_CERTS_DIR
+CRI_DEBUG_SOCK="$(normalize_abs_path "${CRI_STATE_DIR%/}/containerd-debug.sock")" || error "Invalid CRI debug socket path"
+CRI_CERTS_DIR="$(normalize_abs_path "${CRI_CONFIG_DIR%/}/certs.d")" || error "Invalid CRI certs dir path"
+CRI_HOSTS_DIR="$(normalize_abs_path "${CRI_CERTS_DIR%/}/${registry_domain}:${registry_port}")" || error "Invalid CRI registry certs dir path"
+CRI_HOSTS_FILE="$(normalize_abs_path "${CRI_HOSTS_DIR%/}/hosts.toml")" || error "Invalid CRI hosts.toml path"
+MANIFEST_FILE="$(normalize_abs_path "${SEALOS_CRI_MANIFEST:-/var/lib/sealos-k8s/cri-install.manifest}")" || error "Invalid SEALOS_CRI_MANIFEST path"
+MANIFEST_DIR="$(dirname "${MANIFEST_FILE}")"
+SYSTEMD_UNIT_DIR="$(normalize_abs_path "${SEALOS_SYSTEMD_UNIT_DIR:-/etc/systemd/system}")" || error "Invalid SEALOS_SYSTEMD_UNIT_DIR path"
+LD_CONF_DIR="$(normalize_abs_path "${SEALOS_LD_CONF_DIR:-/etc/ld.so.conf.d}")" || error "Invalid SEALOS_LD_CONF_DIR path"
+CRI_LD_CONF=""
+
+readonly CRI_BIN_DIR CRI_PARENT_DIR CRI_CONFIG CRI_CONFIG_DIR CRI_CRICTL_FILE CRI_DATA_DIR
+readonly CRI_SOCK_RAW CRI_SOCK CRI_STATE_DIR CRI_DEBUG_SOCK CRI_CERTS_DIR CRI_HOSTS_DIR CRI_HOSTS_FILE
+readonly MANIFEST_FILE MANIFEST_DIR SYSTEMD_UNIT_DIR LD_CONF_DIR
 readonly CRI_SERVICE="sealos-containerd.service"
 
-if [ ! -f /sys/fs/cgroup/cgroup.controllers ]; then
-  warn "Host does not appear to be running cgroup v2 (/sys/fs/cgroup/cgroup.controllers not found); Kubernetes v1.35+ requires cgroup v2."
-fi
+# Read existing manifest (if any) and determine ownership BEFORE creating or mutating any target directory.
+load_existing_manifest "${MANIFEST_FILE}"
 
-# Optional legacy libseccomp support (not required for containerd-static + static runc)
-if [ -f ../cri/libseccomp.tar.gz ]; then
-  mkdir -p /opt/sealos-cri
-  tar -zxf ../cri/libseccomp.tar.gz -C /opt/sealos-cri
-  echo "/opt/sealos-cri/lib" >/etc/ld.so.conf.d/sealos-containerd.conf
-  ldconfig
-fi
+CRI_PARENT_DIR_OWNED="$(determine_dir_ownership "${CRI_PARENT_DIR}" "${PREV_CRI_PARENT_DIR}" "${PREV_CRI_PARENT_DIR_OWNED}")"
+CRI_BIN_DIR_OWNED="$(determine_dir_ownership "${CRI_BIN_DIR}" "${PREV_CRI_BIN_DIR}" "${PREV_CRI_BIN_DIR_OWNED}")"
+CRI_CONFIG_DIR_OWNED="$(determine_dir_ownership "${CRI_CONFIG_DIR}" "${PREV_CRI_CONFIG_DIR}" "${PREV_CRI_CONFIG_DIR_OWNED}")"
+CRI_DATA_DIR_OWNED="$(determine_dir_ownership "${CRI_DATA_DIR}" "${PREV_CRI_DATA_DIR}" "${PREV_CRI_DATA_DIR_OWNED}")"
+CRI_STATE_DIR_OWNED="$(determine_dir_ownership "${CRI_STATE_DIR}" "${PREV_CRI_STATE_DIR}" "${PREV_CRI_STATE_DIR_OWNED}")"
+readonly CRI_PARENT_DIR_OWNED CRI_BIN_DIR_OWNED CRI_CONFIG_DIR_OWNED CRI_DATA_DIR_OWNED CRI_STATE_DIR_OWNED
 
-mkdir -p "${CRI_CERTS_DIR}" "${CRI_BIN_DIR}" "${CRI_STATE_DIR}" /etc/systemd/system
-cp ../etc/containerd.service "/etc/systemd/system/${CRI_SERVICE}"
+# Carry forward previously recorded binary files when retrying against the same CRI_BIN_DIR.
+if [ "${PREV_MANIFEST_VALID}" = "1" ] && [ -n "${PREV_CRI_BIN_DIR}" ] && [ -n "${PREV_CRI_BIN_FILES}" ]; then
+  prev_bin_dir_norm=""
+  if prev_bin_dir_norm="$(normalize_abs_path "${PREV_CRI_BIN_DIR}" 2>/dev/null)" && [ "${prev_bin_dir_norm}" = "${CRI_BIN_DIR}" ]; then
+    prev_files_csv="${PREV_CRI_BIN_FILES//;/,}"
+    IFS=',' read -r -a prev_bin_arr <<<"${prev_files_csv}"
+    for prev_bin_item in "${prev_bin_arr[@]+"${prev_bin_arr[@]}"}"; do
+      [ -n "${prev_bin_item}" ] && record_installed_bin "${prev_bin_item}"
+    done
+  fi
+fi
 
 tmp_extract_dir=""
 tmp_hosts=""
 tmp_cfg=""
+tmp_manifest=""
 cleanup() {
   if [ -n "${tmp_extract_dir}" ] && [ -d "${tmp_extract_dir}" ]; then
     rm -rf "${tmp_extract_dir}"
@@ -94,8 +303,72 @@ cleanup() {
   if [ -n "${tmp_cfg}" ] && [ -f "${tmp_cfg}" ]; then
     rm -f "${tmp_cfg}"
   fi
+  if [ -n "${tmp_manifest}" ] && [ -f "${tmp_manifest}" ]; then
+    rm -f "${tmp_manifest}"
+  fi
 }
 trap cleanup EXIT
+
+write_install_manifest() {
+  local installed_at=""
+  installed_at="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+  local bin_files_csv=""
+  bin_files_csv="$(format_installed_bin_files)"
+
+  mkdir -p -m 0700 "${MANIFEST_DIR}"
+  chmod 0700 "${MANIFEST_DIR}"
+
+  tmp_manifest="$(mktemp "${MANIFEST_DIR}/.cri-install.manifest.XXXXXX")"
+  chmod 0600 "${tmp_manifest}"
+  {
+    printf 'SCHEMA_VERSION=1\n'
+    printf 'INSTALLED_AT=%s\n' "${installed_at}"
+    printf 'CRI_SERVICE=%s\n' "${CRI_SERVICE}"
+    printf 'CRI_BIN_DIR=%s\n' "${CRI_BIN_DIR}"
+    printf 'CRI_BIN_DIR_OWNED=%s\n' "${CRI_BIN_DIR_OWNED}"
+    printf 'CRI_BIN_FILES=%s\n' "${bin_files_csv}"
+    printf 'CRI_PARENT_DIR=%s\n' "${CRI_PARENT_DIR}"
+    printf 'CRI_PARENT_DIR_OWNED=%s\n' "${CRI_PARENT_DIR_OWNED}"
+    printf 'CRI_CONFIG_DIR=%s\n' "${CRI_CONFIG_DIR}"
+    printf 'CRI_CONFIG_DIR_OWNED=%s\n' "${CRI_CONFIG_DIR_OWNED}"
+    printf 'CRI_CONFIG_FILE=%s\n' "${CRI_CONFIG}"
+    printf 'CRI_CRICTL_FILE=%s\n' "${CRI_CRICTL_FILE}"
+    printf 'CRI_CERTS_DIR=%s\n' "${CRI_CERTS_DIR}"
+    printf 'CRI_HOSTS_FILE=%s\n' "${CRI_HOSTS_FILE}"
+    printf 'CRI_DATA_DIR=%s\n' "${CRI_DATA_DIR}"
+    printf 'CRI_DATA_DIR_OWNED=%s\n' "${CRI_DATA_DIR_OWNED}"
+    printf 'CRI_STATE_DIR=%s\n' "${CRI_STATE_DIR}"
+    printf 'CRI_STATE_DIR_OWNED=%s\n' "${CRI_STATE_DIR_OWNED}"
+    printf 'CRI_SOCK=%s\n' "${CRI_SOCK}"
+    printf 'CRI_DEBUG_SOCK=%s\n' "${CRI_DEBUG_SOCK}"
+    printf 'CRI_LD_CONF=%s\n' "${CRI_LD_CONF}"
+  } >"${tmp_manifest}"
+  chmod 0600 "${tmp_manifest}"
+  mv -f "${tmp_manifest}" "${MANIFEST_FILE}"
+  tmp_manifest=""
+}
+
+# Persist directory ownership manifest BEFORE creating or writing any target directories/files,
+# so partial failures and retries accurately reflect ownership.
+write_install_manifest
+
+if [ ! -f /sys/fs/cgroup/cgroup.controllers ]; then
+  warn "Host does not appear to be running cgroup v2 (/sys/fs/cgroup/cgroup.controllers not found); Kubernetes v1.35+ requires cgroup v2."
+fi
+
+# Optional legacy libseccomp support (not required for containerd-static + static runc)
+if [ -f ../cri/libseccomp.tar.gz ]; then
+  libseccomp_root="${CRI_PARENT_DIR:-/opt/sealos-cri}"
+  mkdir -p "${libseccomp_root}" "${LD_CONF_DIR}"
+  tar -zxf ../cri/libseccomp.tar.gz -C "${libseccomp_root}"
+  CRI_LD_CONF="${LD_CONF_DIR%/}/sealos-containerd.conf"
+  printf '%s/lib\n' "${libseccomp_root}" >"${CRI_LD_CONF}"
+  ldconfig
+  write_install_manifest
+fi
+
+mkdir -p "${CRI_CERTS_DIR}" "${CRI_BIN_DIR}" "${CRI_DATA_DIR}" "${CRI_STATE_DIR}" "${SYSTEMD_UNIT_DIR}"
+cp ../etc/containerd.service "${SYSTEMD_UNIT_DIR}/${CRI_SERVICE}"
 
 install_tar_binaries() {
   local archive="$1"
@@ -103,7 +376,10 @@ install_tar_binaries() {
   tmp_extract_dir="$(mktemp -d -t sealos-containerd-extract.XXXXXX)"
   tar -zxf "${archive}" --strip-components="${strip_components}" -C "${tmp_extract_dir}"
   while IFS= read -r -d '' bin_file; do
-    install -m 0755 "${bin_file}" "${CRI_BIN_DIR}/$(basename "${bin_file}")"
+    local bin_name=""
+    bin_name="$(basename "${bin_file}")"
+    install -m 0755 "${bin_file}" "${CRI_BIN_DIR}/${bin_name}"
+    record_installed_bin "${bin_name}"
   done < <(find "${tmp_extract_dir}" -type f -print0)
   rm -rf "${tmp_extract_dir}"
   tmp_extract_dir=""
@@ -121,18 +397,25 @@ fi
 # Install static runc binary into isolated /opt/sealos-cri/bin
 if [ -f ../cri/runc ]; then
   install -m 0755 ../cri/runc "${CRI_BIN_DIR}/runc"
+  record_installed_bin "runc"
 fi
 
 # Install crictl into isolated /opt/sealos-cri/bin so CRI checks work immediately after sealos-containerd starts
 if [ -f ../cri/crictl ]; then
   install -m 0755 ../cri/crictl "${CRI_BIN_DIR}/crictl"
+  record_installed_bin "crictl"
 elif [ -f ../bin/crictl ]; then
   install -m 0755 ../bin/crictl "${CRI_BIN_DIR}/crictl"
+  record_installed_bin "crictl"
 fi
+
+# Persist exact installed binary list immediately after binary installation.
+write_install_manifest
 
 align_containerd_config() {
   local cfg="$1"
   tmp_cfg="$(mktemp "${CRI_CONFIG_DIR}/config.toml.XXXXXX")"
+  ROOT_DIR="${CRI_DATA_DIR}" \
   STATE_DIR="${CRI_STATE_DIR}" \
   GRPC_SOCK="${CRI_SOCK}" \
   DEBUG_SOCK="${CRI_DEBUG_SOCK}" \
@@ -151,6 +434,12 @@ align_containerd_config() {
       sub(/\][[:space:]]*(#.*)?$/, "", s)
       section = s
       print
+      next
+    }
+    if (section == "" && $0 ~ /^[[:space:]]*root[[:space:]]*=/) {
+      match($0, /^[[:space:]]*/)
+      indent = substr($0, RSTART, RLENGTH)
+      print indent "root = \"" ENVIRON["ROOT_DIR"] "\""
       next
     }
     if (section == "" && $0 ~ /^[[:space:]]*state[[:space:]]*=/) {
@@ -188,8 +477,8 @@ cp ../etc/config.toml "${CRI_CONFIG}"
 align_containerd_config "${CRI_CONFIG}"
 
 # Configure certs.d hosts.toml for private offline registry (with optional Basic Auth)
-certs_dir="${CRI_CERTS_DIR}/${registry_domain}:${registry_port}"
-hosts_file="${certs_dir}/hosts.toml"
+certs_dir="${CRI_HOSTS_DIR}"
+hosts_file="${CRI_HOSTS_FILE}"
 mkdir -p "${certs_dir}"
 
 if [ -f ../etc/hosts.toml ]; then
@@ -242,6 +531,9 @@ else
   chmod 0644 "${hosts_file}"
   logger "configured sealos-containerd certs.d hosts.toml without authentication for ${registry_domain}:${registry_port}"
 fi
+
+# Final atomic manifest update before starting service
+write_install_manifest
 
 systemctl enable "${CRI_SERVICE}"
 systemctl daemon-reload

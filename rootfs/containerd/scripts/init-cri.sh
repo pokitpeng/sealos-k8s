@@ -12,12 +12,13 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-cd "$(dirname "$0")" >/dev/null 2>&1 || exit
+cd "$(dirname "$0")" >/dev/null 2>&1 || exit 1
 source common.sh
-REGISTRY_DOMAIN=${1:-sealos.hub}
-REGISTRY_PORT=${2:-5000}
+REGISTRY_DOMAIN=${1:-${registryDomain:-sealos.hub}}
+REGISTRY_PORT=${2:-${registryPort:-5000}}
+CRI_DATA=${3:-${criData:-/var/lib/sealos-containerd}}
 
 # Install containerd
-if ! bash init-containerd.sh ${REGISTRY_DOMAIN} ${REGISTRY_PORT}; then
+if ! bash init-containerd.sh "${REGISTRY_DOMAIN}" "${REGISTRY_PORT}" "${CRI_DATA}"; then
   error "====init containerd failed!===="
 fi

@@ -143,6 +143,7 @@ type multiArchMockBuildah struct {
 	createdArchs    []string
 	createdNames    []string
 	deletedNames    []string
+	deleteErr       error
 }
 
 func extractArchFromOpts(opts []buildah.FlagSetter) string {
@@ -231,6 +232,9 @@ func (m *multiArchMockBuildah) Create(name, image string, opts ...buildah.FlagSe
 
 func (m *multiArchMockBuildah) Delete(name string) error {
 	m.deletedNames = append(m.deletedNames, name)
+	if m.deleteErr != nil {
+		return m.deleteErr
+	}
 	return nil
 }
 
@@ -626,39 +630,405 @@ func TestInstallProcessorMixedArchGuard(t *testing.T) {
 		}
 	})
 
+	t.Run("reject_patch_image", func(t *testing.T) {
+		cluster := newMixedCluster()
+		mock := &multiArchMockBuildah{}
+		ip := &InstallProcessor{
+			maintenanceContext: context.Background(),
+			ClusterFile:        &stubClusterFile{cluster: cluster},
+			Buildah:            mock,
+			NewImages:          []string{"example.com/patch:v2"},
+		}
+		err := ip.PreProcess(cluster)
+		if err == nil {
+			t.Fatalf("expected error installing PatchImage on mixed-arch cluster, got nil")
+		}
+		for _, want := range []string{"mixed-architecture", "AppImage", "not supported"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Fatalf("error %q missing expected substring %q", err.Error(), want)
+			}
+		}
+		if len(mock.createdRefs) != 0 {
+			t.Fatalf("expected no containers created when rejected, createdRefs=%v", mock.createdRefs)
+		}
+		if len(cluster.Status.Mounts) != 2 {
+			t.Fatalf("expected original 2 rootfs mounts untouched, got %+v", cluster.Status.Mounts)
+		}
+	})
+}
+
+func makeRootfsInspectOutput(version, arch string, extraEnv ...string) *buildah.InspectOutput {
+	env := append([]string{
+		"ARCH_MARKER=" + arch,
+		v2.ImageKubeVersionEnvSysKey + "=" + version,
+		v2.ImageCRIEndpointSysKey + "=/run/sealos-containerd/containerd.sock",
+		v2.ImageCRIConfigSysKey + "=/etc/sealos-containerd/config.toml",
+		v2.ImageCRIBinDirSysKey + "=/opt/sealos-cri/bin",
+		"criData=/var/lib/sealos-containerd",
+		"registryPort=5000",
+	}, extraEnv...)
+	return &buildah.InspectOutput{
+		OCIv1: &ociv1.Image{
+			Platform: ociv1.Platform{OS: "linux", Architecture: arch},
+			Config: ociv1.ImageConfig{
+				Labels: map[string]string{
+					v2.ImageTypeKeys[0]:    string(v2.RootfsImage),
+					v2.ImageVersionKeys[0]: v2.ImageVersionList[0],
+					v2.ImageKubeVersionKey: version,
+				},
+				Env: env,
+			},
+		},
+	}
+}
+
+func TestInstallProcessorMixedArchRootfsUpgrade(t *testing.T) {
+	k8s134 := "ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.34.13"
+	k8s135 := "ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.35.12"
+	k8s136 := "ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.36.8"
+	k8s135AMD := "ghcr.io/pokitpeng/sealos-k8s/kubernetes@sha256:13500000amd64"
+	k8s135ARM := "ghcr.io/pokitpeng/sealos-k8s/kubernetes@sha256:13500000arm64"
+
+	newMixedCluster := func(kubeVer, imgName string) *v2.Cluster {
+		c := &v2.Cluster{
+			Spec: v2.ClusterSpec{
+				Image: v2.ImageList{imgName},
+				Env:   []string{"SPEC_ONLY=from-spec", "OVERRIDE_KEY=from-spec"},
+				Hosts: []v2.Host{
+					{IPS: []string{"10.0.0.1:22"}, Roles: []string{v2.MASTER}},
+					{IPS: []string{"10.0.0.2:22"}, Roles: []string{v2.NODE}},
+				},
+			},
+			Status: v2.ClusterStatus{
+				Mounts: []v2.MountImage{
+					{
+						Name:       "old-rootfs-amd64",
+						Type:       v2.RootfsImage,
+						ImageName:  imgName,
+						Arch:       "amd64",
+						MountPoint: "/mnt/old-amd64",
+						Labels:     map[string]string{v2.ImageKubeVersionKey: kubeVer},
+						Env: map[string]string{
+							v2.ImageKubeVersionEnvSysKey: kubeVer,
+							v2.ImageCRIEndpointSysKey:     "/run/sealos-containerd/containerd.sock",
+							v2.ImageCRIConfigSysKey:       "/etc/sealos-containerd/config.toml",
+							v2.ImageCRIBinDirSysKey:       "/opt/sealos-cri/bin",
+							"criData":                     "/data/custom-containerd",
+							"registryPort":                "5050",
+						},
+					},
+					{
+						Name:       "old-rootfs-arm64",
+						Type:       v2.RootfsImage,
+						ImageName:  imgName,
+						Arch:       "arm64",
+						MountPoint: "/mnt/old-arm64",
+						Labels:     map[string]string{v2.ImageKubeVersionKey: kubeVer},
+						Env: map[string]string{
+							v2.ImageKubeVersionEnvSysKey: kubeVer,
+							v2.ImageCRIEndpointSysKey:     "/run/sealos-containerd/containerd.sock",
+							v2.ImageCRIConfigSysKey:       "/etc/sealos-containerd/config.toml",
+							v2.ImageCRIBinDirSysKey:       "/opt/sealos-cri/bin",
+							"criData":                     "/data/custom-containerd",
+							"registryPort":                "5050",
+						},
+					},
+				},
+			},
+		}
+		c.Name = "mixed-upgrade-test"
+		return c
+	}
+
+	t.Run("full_pipeline_v134_to_v135", func(t *testing.T) {
+		cluster := newMixedCluster("v1.34.13", k8s134)
+		mock := &multiArchMockBuildah{
+			digestByImgArch: map[string]string{
+				k8s135 + "|amd64": k8s135AMD,
+				k8s135 + "|arm64": k8s135ARM,
+			},
+			inspectOutByRef: map[string]*buildah.InspectOutput{
+				k8s135:    makeRootfsInspectOutput("v1.35.12", "amd64"),
+				k8s135AMD: makeRootfsInspectOutput("v1.35.12", "amd64"),
+				k8s135ARM: makeRootfsInspectOutput("v1.35.12", "arm64"),
+			},
+		}
+
+		var probedHosts []string
+		var mirrored []v2.MountImage
+		var mergeUsed bool
+		ip := &InstallProcessor{
+			maintenanceContext: context.Background(),
+			ClusterFile:        &stubClusterFile{cluster: cluster},
+			Buildah:            mock,
+			NewImages:          []string{k8s135},
+			ExtraEnvs:          map[string]string{"OVERRIDE_KEY": "from-cli", "EXTRA_ONLY": "from-cli"},
+			detectHostsArchFn: func(_ *v2.Cluster, hosts []string) (map[string]string, []string, error) {
+				probedHosts = append([]string(nil), hosts...)
+				return map[string]string{
+					"10.0.0.1:22": "amd64",
+					"10.0.0.2:22": "arm64",
+				}, []string{"amd64", "arm64"}, nil
+			},
+			mirrorRegistryFn: func(_ *v2.Cluster, mounts []v2.MountImage, useMerge bool) error {
+				mirrored = append(mirrored, mounts...)
+				mergeUsed = useMerge
+				return nil
+			},
+		}
+
+		if err := ip.PreProcess(cluster); err != nil {
+			t.Fatalf("PreProcess failed: %v", err)
+		}
+		if len(probedHosts) != 2 {
+			t.Fatalf("expected all master+node hosts probed for mixed-arch RootfsImage upgrade, got %v", probedHosts)
+		}
+		if ip.hostArchs["10.0.0.1:22"] != "amd64" || ip.hostArchs["10.0.0.2:22"] != "arm64" {
+			t.Fatalf("expected ip.hostArchs populated, got %+v", ip.hostArchs)
+		}
+		if !reflect.DeepEqual(mock.pulledRefs, []string{k8s135AMD, k8s135ARM}) {
+			t.Fatalf("pulledRefs = %v, want [%s %s]", mock.pulledRefs, k8s135AMD, k8s135ARM)
+		}
+		if len(ip.NewMounts) != 2 || ip.NewMounts[0].Arch != "amd64" || ip.NewMounts[1].Arch != "arm64" {
+			t.Fatalf("expected 2 arch mounts in NewMounts, got %+v", ip.NewMounts)
+		}
+		for _, m := range ip.NewMounts {
+			if m.Env[v2.ImageCRIEndpointSysKey] != "/run/sealos-containerd/containerd.sock" {
+				t.Fatalf("lost SEALOS_SYS_CRI_ENDPOINT on %s mount: %+v", m.Arch, m.Env)
+			}
+			if m.Env["criData"] != "/data/custom-containerd" || m.Env["registryPort"] != "5050" {
+				t.Fatalf("lost custom existing rootfs env on %s mount: %+v", m.Arch, m.Env)
+			}
+			if m.Env[v2.ImageKubeVersionEnvSysKey] != "v1.35.12" {
+				t.Fatalf("expected updated SEALOS_SYS_KUBE_VERSION=v1.35.12 on %s mount, got %q", m.Arch, m.Env[v2.ImageKubeVersionEnvSysKey])
+			}
+			if m.Env["SPEC_ONLY"] != "from-spec" || m.Env["OVERRIDE_KEY"] != "from-cli" || m.Env["EXTRA_ONLY"] != "from-cli" {
+				t.Fatalf("unexpected env precedence on %s mount: %+v", m.Arch, m.Env)
+			}
+		}
+
+		if err := ip.MirrorRegistry(cluster); err != nil {
+			t.Fatalf("MirrorRegistry failed: %v", err)
+		}
+		if !mergeUsed {
+			t.Fatalf("expected MirrorRegistryWithMerge enabled for mixed-arch RootfsImage upgrade")
+		}
+		if len(mirrored) != 2 {
+			t.Fatalf("expected both arch mounts passed to MirrorRegistry, got %d", len(mirrored))
+		}
+
+		rtStub := &stubUpgradeRuntime{}
+		ip.Runtime = rtStub
+		if err := ip.UpgradeIfNeed(cluster); err != nil {
+			t.Fatalf("UpgradeIfNeed failed: %v", err)
+		}
+		if !reflect.DeepEqual(rtStub.upgradeCalls, []string{"v1.35.12"}) {
+			t.Fatalf("expected Runtime.Upgrade called exactly once with v1.35.12, got %v", rtStub.upgradeCalls)
+		}
+		if len(cluster.Status.Mounts) != 2 {
+			t.Fatalf("expected 2 replaced rootfs mounts after upgrade, got %d: %+v", len(cluster.Status.Mounts), cluster.Status.Mounts)
+		}
+		if cluster.GetRootfsImageByArch("amd64").ImageName != k8s135 || cluster.GetRootfsImageByArch("arm64").ImageName != k8s135 {
+			t.Fatalf("expected both arch mounts upgraded to %s, got %+v", k8s135, cluster.Status.Mounts)
+		}
+		if !reflect.DeepEqual([]string(cluster.Spec.Image), []string{k8s135}) {
+			t.Fatalf("expected Spec.Image replaced with [%s], got %v", k8s135, cluster.Spec.Image)
+		}
+		if !reflect.DeepEqual(mock.deletedNames, []string{"old-rootfs-amd64", "old-rootfs-arm64"}) {
+			t.Fatalf("expected both old rootfs containers deleted, got %v", mock.deletedNames)
+		}
+	})
+
+	t.Run("missing_arm64_fails_closed_and_rolls_back_amd64", func(t *testing.T) {
+		cluster := newMixedCluster("v1.34.13", k8s134)
+		mock := &multiArchMockBuildah{
+			digestByImgArch: map[string]string{
+				k8s135 + "|amd64": k8s135AMD, // arm64 intentionally missing
+			},
+			inspectOutByRef: map[string]*buildah.InspectOutput{
+				k8s135:    makeRootfsInspectOutput("v1.35.12", "amd64"),
+				k8s135AMD: makeRootfsInspectOutput("v1.35.12", "amd64"),
+			},
+		}
+		ip := &InstallProcessor{
+			maintenanceContext: context.Background(),
+			ClusterFile:        &stubClusterFile{cluster: cluster},
+			Buildah:            mock,
+			NewImages:          []string{k8s135},
+			detectHostsArchFn: func(_ *v2.Cluster, _ []string) (map[string]string, []string, error) {
+				return map[string]string{"10.0.0.1:22": "amd64", "10.0.0.2:22": "arm64"}, []string{"amd64", "arm64"}, nil
+			},
+		}
+
+		err := ip.PreProcess(cluster)
+		if err == nil || !strings.Contains(err.Error(), "arm64") {
+			t.Fatalf("expected fail-closed arm64 resolution error, got %v", err)
+		}
+		if len(mock.createdNames) != 1 || !reflect.DeepEqual(mock.deletedNames, mock.createdNames) {
+			t.Fatalf("expected created amd64 container rolled back: created=%v deleted=%v", mock.createdNames, mock.deletedNames)
+		}
+		if len(cluster.Status.Mounts) != 2 || cluster.Status.Mounts[0].ImageName != k8s134 || cluster.Status.Mounts[1].ImageName != k8s134 {
+			t.Fatalf("cluster.Status.Mounts must remain untouched on rollback: %+v", cluster.Status.Mounts)
+		}
+		if !reflect.DeepEqual([]string(cluster.Spec.Image), []string{k8s134}) {
+			t.Fatalf("cluster.Spec.Image must remain untouched on rollback: %v", cluster.Spec.Image)
+		}
+	})
+
 	for _, tc := range []struct {
-		name string
-		img  string
+		name      string
+		currVer   string
+		currImg   string
+		targetVer string
+		targetImg string
+		wantErr   string
 	}{
-		{name: "reject_rootfs_image", img: "ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.36.9"},
-		{name: "reject_patch_image", img: "example.com/patch:v2"},
+		{
+			name:      "reject_minor_skip_134_to_136",
+			currVer:   "v1.34.13",
+			currImg:   k8s134,
+			targetVer: "v1.36.8",
+			targetImg: k8s136,
+			wantErr:   "more than one minor",
+		},
+		{
+			name:      "reject_downgrade_135_to_134",
+			currVer:   "v1.35.12",
+			currImg:   k8s135,
+			targetVer: "v1.34.13",
+			targetImg: k8s134,
+			wantErr:   "older version",
+		},
+		{
+			name:      "reject_major_jump_136_to_200",
+			currVer:   "v1.36.8",
+			currImg:   k8s136,
+			targetVer: "v2.0.0",
+			targetImg: "ghcr.io/pokitpeng/sealos-k8s/kubernetes:v2.0.0",
+			wantErr:   "major versions",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cluster := newMixedCluster()
-			mock := &multiArchMockBuildah{}
+			cluster := newMixedCluster(tc.currVer, tc.currImg)
+			mock := &multiArchMockBuildah{
+				inspectOutByRef: map[string]*buildah.InspectOutput{
+					tc.targetImg: makeRootfsInspectOutput(tc.targetVer, "amd64"),
+				},
+			}
 			ip := &InstallProcessor{
 				maintenanceContext: context.Background(),
 				ClusterFile:        &stubClusterFile{cluster: cluster},
 				Buildah:            mock,
-				NewImages:          []string{tc.img},
+				NewImages:          []string{tc.targetImg},
 			}
 			err := ip.PreProcess(cluster)
-			if err == nil {
-				t.Fatalf("expected error installing %s on mixed-arch cluster, got nil", tc.img)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("expected error containing %q, got %v", tc.wantErr, err)
 			}
-			for _, want := range []string{"mixed-architecture", "AppImage", "not supported"} {
-				if !strings.Contains(err.Error(), want) {
-					t.Fatalf("error %q missing expected substring %q", err.Error(), want)
-				}
-			}
-			if len(mock.createdRefs) != 0 {
-				t.Fatalf("expected no containers created when rejected, createdRefs=%v", mock.createdRefs)
+			if len(mock.pulledRefs) != 0 || len(mock.createdRefs) != 0 {
+				t.Fatalf("must fail before pull/create: pulled=%v created=%v", mock.pulledRefs, mock.createdRefs)
 			}
 			if len(cluster.Status.Mounts) != 2 {
-				t.Fatalf("expected original 2 rootfs mounts untouched, got %+v", cluster.Status.Mounts)
+				t.Fatalf("cluster.Status.Mounts must remain untouched: %+v", cluster.Status.Mounts)
 			}
 		})
 	}
+
+	t.Run("same_version_replay_is_allowed", func(t *testing.T) {
+		k8s134Rebuild := "ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.34.13-r2"
+		k8s134AMD := "ghcr.io/pokitpeng/sealos-k8s/kubernetes@sha256:13420000amd64"
+		k8s134ARM := "ghcr.io/pokitpeng/sealos-k8s/kubernetes@sha256:13420000arm64"
+		cluster := newMixedCluster("v1.34.13", k8s134)
+		mock := &multiArchMockBuildah{
+			digestByImgArch: map[string]string{
+				k8s134Rebuild + "|amd64": k8s134AMD,
+				k8s134Rebuild + "|arm64": k8s134ARM,
+			},
+			inspectOutByRef: map[string]*buildah.InspectOutput{
+				k8s134Rebuild: makeRootfsInspectOutput("v1.34.13", "amd64"),
+				k8s134AMD:     makeRootfsInspectOutput("v1.34.13", "amd64"),
+				k8s134ARM:     makeRootfsInspectOutput("v1.34.13", "arm64"),
+			},
+		}
+		ip := &InstallProcessor{
+			maintenanceContext: context.Background(),
+			ClusterFile:        &stubClusterFile{cluster: cluster},
+			Buildah:            mock,
+			NewImages:          []string{k8s134Rebuild},
+			detectHostsArchFn: func(_ *v2.Cluster, _ []string) (map[string]string, []string, error) {
+				return map[string]string{"10.0.0.1:22": "amd64", "10.0.0.2:22": "arm64"}, []string{"amd64", "arm64"}, nil
+			},
+		}
+		if err := ip.PreProcess(cluster); err != nil {
+			t.Fatalf("expected same-version replay to be allowed, got %v", err)
+		}
+		if len(ip.NewMounts) != 2 {
+			t.Fatalf("expected 2 mounts for same-version replay, got %+v", ip.NewMounts)
+		}
+	})
+
+	t.Run("host_arch_detection_failure_fails_closed", func(t *testing.T) {
+		cluster := newMixedCluster("v1.34.13", k8s134)
+		mock := &multiArchMockBuildah{
+			inspectOutByRef: map[string]*buildah.InspectOutput{
+				k8s135: makeRootfsInspectOutput("v1.35.12", "amd64"),
+			},
+		}
+		ip := &InstallProcessor{
+			maintenanceContext: context.Background(),
+			ClusterFile:        &stubClusterFile{cluster: cluster},
+			Buildah:            mock,
+			NewImages:          []string{k8s135},
+			detectHostsArchFn: func(_ *v2.Cluster, _ []string) (map[string]string, []string, error) {
+				return nil, nil, errors.New("ssh unreachable on 10.0.0.2:22")
+			},
+		}
+		err := ip.PreProcess(cluster)
+		if err == nil || !strings.Contains(err.Error(), "ssh unreachable") {
+			t.Fatalf("expected fail-closed host arch detection error, got %v", err)
+		}
+		if len(mock.pulledRefs) != 0 || len(mock.createdRefs) != 0 {
+			t.Fatalf("must not pull or create containers when host arch detection fails")
+		}
+	})
+
+	t.Run("delete_old_container_failure_is_best_effort", func(t *testing.T) {
+		cluster := newMixedCluster("v1.34.13", k8s134)
+		mock := &multiArchMockBuildah{
+			digestByImgArch: map[string]string{
+				k8s135 + "|amd64": k8s135AMD,
+				k8s135 + "|arm64": k8s135ARM,
+			},
+			inspectOutByRef: map[string]*buildah.InspectOutput{
+				k8s135:    makeRootfsInspectOutput("v1.35.12", "amd64"),
+				k8s135AMD: makeRootfsInspectOutput("v1.35.12", "amd64"),
+				k8s135ARM: makeRootfsInspectOutput("v1.35.12", "arm64"),
+			},
+			deleteErr: errors.New("container busy"),
+		}
+		ip := &InstallProcessor{
+			maintenanceContext: context.Background(),
+			ClusterFile:        &stubClusterFile{cluster: cluster},
+			Buildah:            mock,
+			NewImages:          []string{k8s135},
+			detectHostsArchFn: func(_ *v2.Cluster, _ []string) (map[string]string, []string, error) {
+				return map[string]string{"10.0.0.1:22": "amd64", "10.0.0.2:22": "arm64"}, []string{"amd64", "arm64"}, nil
+			},
+		}
+		if err := ip.PreProcess(cluster); err != nil {
+			t.Fatalf("PreProcess failed: %v", err)
+		}
+		ip.Runtime = &stubUpgradeRuntime{}
+		if err := ip.UpgradeIfNeed(cluster); err != nil {
+			t.Fatalf("UpgradeIfNeed must succeed even when old container delete fails, got %v", err)
+		}
+		if len(mock.deletedNames) != 2 {
+			t.Fatalf("expected delete attempted for both old containers, got %v", mock.deletedNames)
+		}
+		if cluster.GetRootfsImageByArch("amd64").ImageName != k8s135 || cluster.GetRootfsImageByArch("arm64").ImageName != k8s135 {
+			t.Fatalf("expected mounts still replaced with %s", k8s135)
+		}
+	})
 }
 
 func TestMountClusterImagesMultiArchAppImagesAndSingleArchFallback(t *testing.T) {

@@ -19,6 +19,8 @@
 // - Wrap remote kubeadm upgrade apply, kubeadm upgrade node, and kubeadm init
 //   phase cert/kubeconfig migration commands with withCRIBinPath so isolated
 //   crictl is consistently discoverable during upgrades.
+// - Guard changeCRIVersion so nodes whose /etc/image-cri-shim.yaml no longer
+//   references legacy v1alpha2 skip unnecessary image-cri-shim/kubelet restarts.
 
 package kubernetes
 
@@ -878,10 +880,9 @@ func (k *KubeadmRuntime) tryUpgradeNode(ip, upgradeCmd string) error {
 }
 
 func (k *KubeadmRuntime) changeCRIVersion(ip string) error {
-	return k.sshCmdAsyncSeq(ip,
-		"sed -i \"s/v1alpha2/v1/\" /etc/image-cri-shim.yaml",
-		"systemctl restart image-cri-shim",
-		"systemctl restart kubelet",
+	return k.sshCmdAsync(
+		ip,
+		`if [ -f /etc/image-cri-shim.yaml ] && grep -q 'v1alpha2' /etc/image-cri-shim.yaml; then sed -i "s/v1alpha2/v1/" /etc/image-cri-shim.yaml && systemctl restart image-cri-shim && systemctl restart kubelet; fi`,
 	)
 }
 

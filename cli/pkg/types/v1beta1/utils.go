@@ -17,6 +17,9 @@ Modified Notice (sealos-k8s, 2026-12-31):
 - Added multi-arch mount selection helpers and per-arch rootfs replacement.
 - Added Cluster.GetCRIEndpoint, Cluster.GetCRIConfig, and Cluster.GetCRIBinDir
   to read isolated CRI runtime configuration from rootfs environment variables.
+Modified Notice (sealos-k8s, 2027-01-01):
+- Grouped rootfs replacement by EffectiveArch() so legacy single-arch mounts
+  with empty Arch are cleanly replaced when upgraded to explicit-Arch mounts.
 */
 
 package v1beta1
@@ -277,7 +280,7 @@ func (c *Cluster) ReplaceRootfsImage() {
 		if img.Labels[ImageKubeVersionKey] == "" {
 			continue
 		}
-		archKey := NormalizeArch(img.Arch)
+		archKey := img.EffectiveArch()
 		if _, exists := archIndices[archKey]; !exists {
 			archOrder = append(archOrder, archKey)
 		}

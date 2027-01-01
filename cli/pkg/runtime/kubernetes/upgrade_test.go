@@ -11,11 +11,17 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// Modified Notice (sealos-k8s, 2027-01-01):
+// - Added tests for major version upgrade guard, v1.34->v1.35->v1.36
+//   autoUpdateConfig preservation of imageRepository, isolated CRI socket, and
+//   TopologyManager options, and guarded changeCRIVersion command.
 
 package kubernetes
 
 import (
 	"bytes"
+	"context"
 	"os"
 	"path/filepath"
 	"sort"
@@ -722,3 +728,195 @@ func (s *stubKubeClient) Discovery() discovery.DiscoveryInterface { return nil }
 func (s *stubKubeClient) KubernetesDynamic() dynamic.Interface { return nil }
 
 func (s *stubKubeClient) Config() *rest.Config { return s.cfg }
+
+func TestKubeadmRuntimeUpgradeRejectsInvalidVersionTransitions(t *testing.T) {
+	tests := []struct {
+		name    string
+		curr    string
+		target  string
+		wantErr string
+	}{
+		{
+			name:    "reject_major_version_jump",
+			curr:    "v1.36.8",
+			target:  "v2.0.0",
+			wantErr: "major versions",
+		},
+		{
+			name:    "reject_downgrade",
+			curr:    "v1.35.12",
+			target:  "v1.34.13",
+			wantErr: "older version",
+		},
+		{
+			name:    "reject_minor_skip",
+			curr:    "v1.34.13",
+			target:  "v1.36.8",
+			wantErr: "more than one",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rt := &KubeadmRuntime{
+				cluster: &v1beta1.Cluster{
+					Status: v1beta1.ClusterStatus{
+						Mounts: []v1beta1.MountImage{
+							{
+								Type:   v1beta1.RootfsImage,
+								Labels: map[string]string{v1beta1.ImageKubeVersionKey: tt.curr},
+							},
+						},
+					},
+				},
+			}
+			err := rt.Upgrade(tt.target)
+			if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+				t.Fatalf("Upgrade(%q -> %q) error = %v, want substring %q", tt.curr, tt.target, err, tt.wantErr)
+			}
+		})
+	}
+}
+
+func TestAutoUpdateConfigPreservesIsolatedCRIAndTopologyManagerForV134ToV136(t *testing.T) {
+	rootDir := t.TempDir()
+	prevRuntimeRoot := constants.DefaultRuntimeRootDir
+	constants.DefaultRuntimeRootDir = rootDir
+	t.Cleanup(func() {
+		constants.DefaultRuntimeRootDir = prevRuntimeRoot
+	})
+
+	clusterConfig := `apiVersion: kubeadm.k8s.io/v1beta4
+kind: ClusterConfiguration
+kubernetesVersion: v1.34.13
+imageRepository: sealos.hub:5000
+networking:
+  serviceSubnet: 10.96.0.0/12
+  podSubnet: 10.244.0.0/16
+  dnsDomain: cluster.local
+apiServer:
+  certSANs:
+  - 127.0.0.1`
+	kubeletConfig := `apiVersion: kubelet.config.k8s.io/v1beta1
+kind: KubeletConfiguration
+cgroupDriver: systemd
+containerRuntimeEndpoint: unix:///run/sealos-containerd/containerd.sock
+topologyManagerPolicy: best-effort
+topologyManagerScope: container
+topologyManagerPolicyOptions:
+  prefer-closest-numa-nodes: "true"`
+
+	client := clientset.NewSimpleClientset(
+		&corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      ckubeadm.KubeadmConfigConfigMap,
+				Namespace: metav1.NamespaceSystem,
+			},
+			Data: map[string]string{
+				ckubeadm.ClusterConfigurationConfigMapKey: clusterConfig,
+			},
+		},
+		&corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      ckubeadm.KubeletBaseConfigurationConfigMap,
+				Namespace: metav1.NamespaceSystem,
+			},
+			Data: map[string]string{
+				ckubeadm.KubeletBaseConfigurationConfigMapKey: kubeletConfig,
+			},
+		},
+	)
+
+	cfgDir := filepath.Join(rootDir, "test-cluster", "etc")
+	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+		t.Fatalf("mkdir etc dir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(cfgDir, "admin.conf"), []byte("apiVersion: v1\nkind: Config\n"), 0o600); err != nil {
+		t.Fatalf("write admin.conf: %v", err)
+	}
+
+	rt := &KubeadmRuntime{
+		cli: &stubKubeClient{
+			k8s: client,
+			cfg: &rest.Config{Host: "https://127.0.0.1:6443"},
+		},
+		cluster:       &v1beta1.Cluster{},
+		kubeadmConfig: types.NewKubeadmConfig(),
+		pathResolver:  constants.NewPathResolver("test-cluster"),
+	}
+
+	for _, targetVer := range []string{"v1.35.12", "v1.36.8"} {
+		conversion, _, err := rt.autoUpdateConfig(targetVer)
+		if err != nil {
+			t.Fatalf("autoUpdateConfig(%s) error = %v", targetVer, err)
+		}
+
+		cmKubeadm, err := client.CoreV1().ConfigMaps(metav1.NamespaceSystem).Get(context.Background(), ckubeadm.KubeadmConfigConfigMap, metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("get kubeadm-config after %s: %v", targetVer, err)
+		}
+		gotClusterCfg := cmKubeadm.Data[ckubeadm.ClusterConfigurationConfigMapKey]
+		for _, want := range []string{
+			"kubernetesVersion: " + targetVer,
+			"imageRepository: sealos.hub:5000",
+			"apiVersion: kubeadm.k8s.io/v1beta4",
+		} {
+			if !strings.Contains(gotClusterCfg, want) {
+				t.Fatalf("kubeadm-config after %s missing %q:\n%s", targetVer, want, gotClusterCfg)
+			}
+		}
+
+		cmKubelet, err := client.CoreV1().ConfigMaps(metav1.NamespaceSystem).Get(context.Background(), ckubeadm.KubeletBaseConfigurationConfigMap, metav1.GetOptions{})
+		if err != nil {
+			t.Fatalf("get kubelet-config after %s: %v", targetVer, err)
+		}
+		gotKubeletCfg := cmKubelet.Data[ckubeadm.KubeletBaseConfigurationConfigMapKey]
+		for _, want := range []string{
+			"containerRuntimeEndpoint: unix:///run/sealos-containerd/containerd.sock",
+			"topologyManagerPolicy: best-effort",
+			"topologyManagerScope: container",
+			`prefer-closest-numa-nodes: "true"`,
+		} {
+			if !strings.Contains(gotKubeletCfg, want) {
+				t.Fatalf("kubelet-config after %s missing %q:\n%s", targetVer, want, gotKubeletCfg)
+			}
+		}
+
+		syncedKubelet, err := marshalKubeletConfigForVersion(conversion.KubeletConfiguration, targetVer)
+		if err != nil {
+			t.Fatalf("marshalKubeletConfigForVersion(%s) error = %v", targetVer, err)
+		}
+		for _, want := range []string{
+			"containerRuntimeEndpoint: unix:///run/sealos-containerd/containerd.sock",
+			"topologyManagerPolicy: best-effort",
+			`prefer-closest-numa-nodes: "true"`,
+		} {
+			if !strings.Contains(string(syncedKubelet), want) {
+				t.Fatalf("synced kubelet config after %s missing %q:\n%s", targetVer, want, syncedKubelet)
+			}
+		}
+	}
+}
+
+func TestChangeCRIVersionGuardsLegacyV1Alpha2(t *testing.T) {
+	stub := &stubSSH{}
+	rt := &KubeadmRuntime{
+		execer: stub,
+	}
+	if err := rt.changeCRIVersion("10.0.0.1:22"); err != nil {
+		t.Fatalf("changeCRIVersion() error = %v", err)
+	}
+	if len(stub.asyncCalls) != 1 {
+		t.Fatalf("expected 1 guarded shell command, got %d: %v", len(stub.asyncCalls), stub.asyncCalls)
+	}
+	cmd := stub.asyncCalls[0]
+	for _, want := range []string{
+		"if [ -f /etc/image-cri-shim.yaml ] && grep -q 'v1alpha2' /etc/image-cri-shim.yaml; then",
+		"systemctl restart image-cri-shim",
+		"systemctl restart kubelet",
+	} {
+		if !strings.Contains(cmd, want) {
+			t.Fatalf("changeCRIVersion command %q missing %q", cmd, want)
+		}
+	}
+}

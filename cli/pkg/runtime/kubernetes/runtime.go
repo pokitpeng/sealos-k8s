@@ -11,6 +11,10 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// Modified Notice (sealos-k8s, 2027-01-01):
+// - Added major version mismatch guard (v0.Major() != v1.Major()) in
+//   KubeadmRuntime.Upgrade.
 
 package kubernetes
 
@@ -249,6 +253,13 @@ func (k *KubeadmRuntime) Upgrade(version string) error {
 			version,
 		)
 	} else {
+		if v0.Major() != v1.Major() {
+			return fmt.Errorf(
+				"cannot upgrade across major versions, %s -> %s",
+				currVersion,
+				version,
+			)
+		}
 		if v0.GreaterThan(v1) {
 			return fmt.Errorf("cannot apply an older version %s than %s", version, currVersion)
 		}

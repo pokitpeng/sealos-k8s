@@ -189,6 +189,39 @@ func TestReplaceRootfsImageUpgradesEachArchIndependently(t *testing.T) {
 	}
 }
 
+func TestReplaceRootfsImageUpgradesLegacyEmptyArchToExplicitArch(t *testing.T) {
+	cluster := &Cluster{}
+	cluster.Spec.Image = []string{
+		"ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.34.13",
+		"ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.35.12",
+	}
+	cluster.Status.Mounts = []MountImage{
+		{
+			Name:      "legacy-old",
+			Type:      RootfsImage,
+			ImageName: "ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.34.13",
+			Arch:      "",
+			Labels:    map[string]string{ImageKubeVersionKey: "v1.34.13"},
+		},
+		{
+			Name:      "explicit-new",
+			Type:      RootfsImage,
+			ImageName: "ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.35.12",
+			Arch:      runtime.GOARCH,
+			Labels:    map[string]string{ImageKubeVersionKey: "v1.35.12"},
+		},
+	}
+
+	cluster.ReplaceRootfsImage()
+
+	if len(cluster.Status.Mounts) != 1 || cluster.Status.Mounts[0].Name != "explicit-new" {
+		t.Fatalf("expected legacy empty-arch mount replaced by explicit %s mount, got %+v", runtime.GOARCH, cluster.Status.Mounts)
+	}
+	if len(cluster.Spec.Image) != 1 || cluster.Spec.Image[0] != "ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.35.12" {
+		t.Fatalf("expected old image removed from Spec.Image, got %v", cluster.Spec.Image)
+	}
+}
+
 func TestSelectAppMountsForArch(t *testing.T) {
 	mounts := []MountImage{
 		{Name: "rootfs-amd64", Type: RootfsImage, ImageName: "k8s:v1.36.8", Arch: "amd64"},

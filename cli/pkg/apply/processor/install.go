@@ -11,6 +11,12 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// Modified Notice (sealos-k8s, 2027-01-01):
+// - Enabled mixed-arch RootfsImage upgrades (keeping PatchImage blocked on
+//   mixed-arch clusters) with pre-pull semver validation, fail-closed node
+//   architecture probing, per-arch digest mounting with rollback, env
+//   preservation, and best-effort cleanup of replaced rootfs containers.
 
 package processor
 
@@ -21,6 +27,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/Masterminds/semver/v3"
 	ociv1 "github.com/opencontainers/image-spec/specs-go/v1"
 	"golang.org/x/sync/errgroup"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -177,6 +184,236 @@ func (c *InstallProcessor) resolveClusterArchs(cluster *v2.Cluster) []string {
 	return []string{goruntime.GOARCH}
 }
 
+func validateKubeUpgradeVersion(currVersion, targetVersion string) error {
+	v0, err := semver.NewVersion(currVersion)
+	if err != nil {
+		return fmt.Errorf("invalid current kubernetes version %q: %w", currVersion, err)
+	}
+	v1, err := semver.NewVersion(targetVersion)
+	if err != nil {
+		return fmt.Errorf("invalid target kubernetes version %q: %w", targetVersion, err)
+	}
+	if v0.Equal(v1) {
+		return nil
+	}
+	if v0.Major() != v1.Major() {
+		return fmt.Errorf("cannot upgrade across major versions, %s -> %s", currVersion, targetVersion)
+	}
+	if v0.GreaterThan(v1) {
+		return fmt.Errorf("cannot apply an older version %s than %s", targetVersion, currVersion)
+	}
+	if v0.Minor()+1 < v1.Minor() {
+		return fmt.Errorf("cannot be upgraded across more than one minor release, %s -> %s", currVersion, targetVersion)
+	}
+	return nil
+}
+
+func (c *InstallProcessor) ensureHostArchsForRootfsUpgrade(cluster *v2.Cluster, clusterArchs []string) ([]string, error) {
+	hosts := uniqueHostList(
+		cluster.GetMasterIPAndPortList(),
+		cluster.GetNodeIPAndPortList(),
+	)
+	if len(hosts) == 0 {
+		return clusterArchs, nil
+	}
+	needProbe := len(clusterArchs) > 1 || (len(clusterArchs) == 1 && clusterArchs[0] != goruntime.GOARCH)
+	if !needProbe {
+		return clusterArchs, nil
+	}
+
+	allCovered := len(c.hostArchs) >= len(hosts)
+	if allCovered {
+		for _, h := range hosts {
+			if strings.TrimSpace(c.hostArchs[h]) == "" {
+				allCovered = false
+				break
+			}
+		}
+	}
+	if allCovered {
+		return clusterArchs, nil
+	}
+
+	detectFn := c.detectHostsArchFn
+	if detectFn == nil {
+		detectFn = detectClusterHostsArch
+	}
+	hostArchs, detectedArchs, err := detectFn(cluster, hosts)
+	if err != nil {
+		return nil, fmt.Errorf("failed to detect cluster node architectures for RootfsImage upgrade: %w", err)
+	}
+	for _, h := range hosts {
+		if strings.TrimSpace(hostArchs[h]) == "" {
+			return nil, fmt.Errorf("failed to detect architecture for host %s during RootfsImage upgrade", h)
+		}
+	}
+	c.hostArchs = hostArchs
+
+	merged := make(map[string]struct{}, len(clusterArchs)+len(detectedArchs))
+	for _, a := range clusterArchs {
+		if norm := v2.NormalizeArch(a); norm != "" {
+			merged[norm] = struct{}{}
+		}
+	}
+	for _, a := range detectedArchs {
+		if norm := v2.NormalizeArch(a); norm != "" {
+			merged[norm] = struct{}{}
+		}
+	}
+	archs := make([]string, 0, len(merged))
+	for a := range merged {
+		archs = append(archs, a)
+	}
+	sort.Strings(archs)
+	c.clusterArchs = archs
+	return archs, nil
+}
+
+func mergeRootfsUpgradeEnv(imageDefaults, existingRootfsEnv, specEnv, extraEnvs map[string]string, kubeVersion string) map[string]string {
+	var preservedExisting map[string]string
+	if len(existingRootfsEnv) > 0 {
+		preservedExisting = make(map[string]string, len(existingRootfsEnv))
+		for k, v := range existingRootfsEnv {
+			// Do not let the previous rootfs's version stamp clobber the new image's version.
+			if k == v2.ImageKubeVersionEnvSysKey && kubeVersion != "" {
+				continue
+			}
+			preservedExisting[k] = v
+		}
+	}
+	merged := maps.Merge(imageDefaults, preservedExisting, specEnv, extraEnvs)
+	if kubeVersion != "" {
+		if _, inExtra := extraEnvs[v2.ImageKubeVersionEnvSysKey]; !inExtra {
+			if _, inSpec := specEnv[v2.ImageKubeVersionEnvSysKey]; !inSpec {
+				if _, exists := merged[v2.ImageKubeVersionEnvSysKey]; exists {
+					merged[v2.ImageKubeVersionEnvSysKey] = kubeVersion
+				}
+			}
+		}
+	}
+	return merged
+}
+
+func mountRootfsImageForArchs(
+	bdah buildah.Interface,
+	cluster *v2.Cluster,
+	img string,
+	archs []string,
+	extraEnvs map[string]string,
+) ([]v2.MountImage, error) {
+	multiArch := len(archs) > 1
+	needPlatformResolve := multiArch || (len(archs) == 1 && archs[0] != goruntime.GOARCH)
+	specEnv := maps.FromSlice(cluster.Spec.Env)
+
+	existingEnvForArch := func(arch string) map[string]string {
+		if existing := cluster.GetRootfsImageByArch(arch); existing != nil {
+			return existing.Env
+		}
+		if fallback := cluster.GetRootfsImage(); fallback != nil {
+			return fallback.Env
+		}
+		return nil
+	}
+
+	if !needPlatformResolve {
+		if err := bdah.Pull([]string{img}, buildah.WithPullPolicyOption(buildah.PullIfMissing.String())); err != nil {
+			return nil, err
+		}
+		ctrName := rand.Generator(8)
+		bderInfo, err := bdah.Create(ctrName, img)
+		if err != nil {
+			return nil, err
+		}
+		mount := &v2.MountImage{
+			Name:       bderInfo.Container,
+			MountPoint: bderInfo.MountPoint,
+			ImageName:  img,
+		}
+		if err = ociToImageMountFromRef(bdah, mount, img); err != nil {
+			if bderInfo.Container != "" {
+				if delErr := bdah.Delete(bderInfo.Container); delErr != nil {
+					logger.Warn("failed to cleanup container %s after rootfs inspect failure: %v", bderInfo.Container, delErr)
+				}
+			}
+			return nil, err
+		}
+		targetArch := ""
+		if len(archs) > 0 {
+			targetArch = archs[0]
+		}
+		mount.Env = mergeRootfsUpgradeEnv(mount.Env, existingEnvForArch(targetArch), specEnv, extraEnvs, mount.KubeVersion())
+		cluster.Status.Mounts = upsertMountByImageAndArch(cluster.Status.Mounts, *mount)
+		return []v2.MountImage{*mount}, nil
+	}
+
+	resolver, hasResolver := bdah.(buildah.PlatformImageResolver)
+	if multiArch && !hasResolver {
+		return nil, fmt.Errorf("buildah client does not support multi-platform resolution required for RootfsImage %s on architectures %v", img, archs)
+	}
+
+	staged := make([]v2.MountImage, 0, len(archs))
+	createdContainers := make([]string, 0, len(archs))
+	cleanupCreated := func() {
+		for _, name := range createdContainers {
+			if name == "" {
+				continue
+			}
+			if delErr := bdah.Delete(name); delErr != nil {
+				logger.Warn("failed to cleanup container %s after rootfs mount failure: %v", name, delErr)
+			}
+		}
+	}
+
+	for _, arch := range archs {
+		pf := ociv1.Platform{OS: "linux", Architecture: arch}
+		pullRef := img
+		if hasResolver {
+			resolved, resErr := resolver.ResolveImageForPlatform(img, pf)
+			if resErr != nil {
+				cleanupCreated()
+				return nil, fmt.Errorf("failed to resolve RootfsImage %s for linux/%s: %w", img, arch, resErr)
+			}
+			pullRef = resolved
+		}
+		platformOpt := buildah.WithPlatformOption(pf)
+		pullOpts := []buildah.FlagSetter{
+			buildah.WithPullPolicyOption(buildah.PullIfMissing.String()),
+			platformOpt,
+		}
+		createOpts := []buildah.FlagSetter{platformOpt}
+
+		if err := bdah.Pull([]string{pullRef}, pullOpts...); err != nil {
+			cleanupCreated()
+			return nil, fmt.Errorf("failed to pull RootfsImage %s for linux/%s: %w", img, arch, err)
+		}
+		ctrName := rand.Generator(8)
+		bderInfo, err := bdah.Create(ctrName, pullRef, createOpts...)
+		if err != nil {
+			cleanupCreated()
+			return nil, fmt.Errorf("failed to create container for RootfsImage %s (linux/%s): %w", img, arch, err)
+		}
+		createdContainers = append(createdContainers, bderInfo.Container)
+
+		mount := &v2.MountImage{
+			Name:       bderInfo.Container,
+			MountPoint: bderInfo.MountPoint,
+			ImageName:  img,
+			Arch:       arch,
+		}
+		if err = ociToImageMountFromRef(bdah, mount, pullRef); err != nil {
+			cleanupCreated()
+			return nil, err
+		}
+		mount.Env = mergeRootfsUpgradeEnv(mount.Env, existingEnvForArch(arch), specEnv, extraEnvs, mount.KubeVersion())
+		staged = append(staged, *mount)
+	}
+
+	for _, m := range staged {
+		cluster.Status.Mounts = upsertMountByImageAndArch(cluster.Status.Mounts, m)
+	}
+	return staged, nil
+}
+
 func (c *InstallProcessor) PreProcess(cluster *v2.Cluster) error {
 	logger.Info("Executing PreProcess Pipeline in InstallProcessor")
 	clusterArchs := c.resolveClusterArchs(cluster)
@@ -184,6 +421,7 @@ func (c *InstallProcessor) PreProcess(cluster *v2.Cluster) error {
 
 	imageTypes := sets.NewString()
 	imageTypeByName := make(map[string]string, len(c.NewImages))
+	kubeVersionByName := make(map[string]string, len(c.NewImages))
 	for _, image := range c.NewImages {
 		oci, err := inspectImageForArchs(c.Buildah, image, clusterArchs)
 		if err != nil && len(clusterArchs) == 1 && clusterArchs[0] == goruntime.GOARCH {
@@ -199,13 +437,38 @@ func (c *InstallProcessor) PreProcess(cluster *v2.Cluster) error {
 			if t := maps.GetFromKeys(oci.OCIv1.Config.Labels, v2.ImageTypeKeys...); t != "" {
 				imgType = t
 			}
+			if kv := oci.OCIv1.Config.Labels[v2.ImageKubeVersionKey]; kv != "" {
+				kubeVersionByName[image] = kv
+			}
 		}
 		imageTypes.Insert(imgType)
 		imageTypeByName[image] = imgType
 	}
 
-	if len(clusterArchs) > 1 && (imageTypes.Has(string(v2.RootfsImage)) || imageTypes.Has(string(v2.PatchImage))) {
-		return fmt.Errorf("installing RootfsImage or PatchImage on a mixed-architecture cluster (architectures: %s) is not supported yet; only AppImage installation is supported on mixed-arch clusters", strings.Join(clusterArchs, ", "))
+	if len(clusterArchs) > 1 && imageTypes.Has(string(v2.PatchImage)) {
+		return fmt.Errorf("installing PatchImage on a mixed-architecture cluster (architectures: %s) is not supported yet; only RootfsImage upgrade and AppImage installation are supported on mixed-arch clusters", strings.Join(clusterArchs, ", "))
+	}
+
+	// Pre-validate Kubernetes upgrade semver before probing/pulling/mounting
+	// so invalid jumps or downgrades fail closed without touching cluster state.
+	if imageTypes.Has(string(v2.RootfsImage)) {
+		if currRootfs := cluster.GetRootfsImage(); currRootfs != nil && currRootfs.KubeVersion() != "" {
+			for _, img := range c.NewImages {
+				if imageTypeByName[img] == string(v2.RootfsImage) && kubeVersionByName[img] != "" {
+					if err := validateKubeUpgradeVersion(currRootfs.KubeVersion(), kubeVersionByName[img]); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		var err error
+		clusterArchs, err = c.ensureHostArchsForRootfsUpgrade(cluster, clusterArchs)
+		if err != nil {
+			return err
+		}
+		if len(clusterArchs) > 1 && imageTypes.Has(string(v2.PatchImage)) {
+			return fmt.Errorf("installing PatchImage on a mixed-architecture cluster (architectures: %s) is not supported yet; only RootfsImage upgrade and AppImage installation are supported on mixed-arch clusters", strings.Join(clusterArchs, ", "))
+		}
 	}
 
 	// This code ensures that `mount` always contains the latest `MountImage` instances from `cluster.Status.Mounts`
@@ -255,6 +518,15 @@ func (c *InstallProcessor) PreProcess(cluster *v2.Cluster) error {
 		isApp := imgType == "" || imgType == string(v2.AppImage)
 		if isApp {
 			newMounts, err := mountAppImageForArchs(c.Buildah, cluster, img, clusterArchs, false, c.ExtraEnvs)
+			if err != nil {
+				return err
+			}
+			cluster.Spec.Image = stringsutil.Merge(cluster.Spec.Image, img)
+			c.NewMounts = append(c.NewMounts, newMounts...)
+			continue
+		}
+		if imgType == string(v2.RootfsImage) {
+			newMounts, err := mountRootfsImageForArchs(c.Buildah, cluster, img, clusterArchs, c.ExtraEnvs)
 			if err != nil {
 				return err
 			}
@@ -332,10 +604,34 @@ func (c *InstallProcessor) UpgradeIfNeed(cluster *v2.Cluster) error {
 			return err
 		}
 		upgradedVersions.Insert(version)
+		prevRootfsMounts := cluster.GetRootfsImages()
 		//upgrade success; replace the old cluster mount
 		cluster.ReplaceRootfsImage()
+		c.cleanupReplacedRootfsContainers(prevRootfsMounts, cluster.GetRootfsImages())
 	}
 	return nil
+}
+
+func (c *InstallProcessor) cleanupReplacedRootfsContainers(before, after []v2.MountImage) {
+	if c.Buildah == nil || len(before) == 0 {
+		return
+	}
+	activeNames := sets.NewString()
+	for _, m := range after {
+		if m.Name != "" {
+			activeNames.Insert(m.Name)
+		}
+	}
+	deleted := sets.NewString()
+	for _, old := range before {
+		if old.Name == "" || activeNames.Has(old.Name) || deleted.Has(old.Name) {
+			continue
+		}
+		deleted.Insert(old.Name)
+		if err := c.Buildah.Delete(old.Name); err != nil {
+			logger.Warn("failed to delete replaced rootfs container %s (%s): %v", old.Name, old.ImageName, err)
+		}
+	}
 }
 
 func (c *InstallProcessor) PostProcess(*v2.Cluster) error {

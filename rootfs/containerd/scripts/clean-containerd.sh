@@ -555,26 +555,56 @@ shim_argv_matches_isolated_instance() {
     if [ -n "${addr_val}" ] && [ "${#sock_targets[@]}" -gt 0 ]; then
       local addr_path="${addr_val#unix://}"
       local norm_addr=""
-      if norm_addr="$(normalize_clean_path_lexical "${addr_path}" 2>/dev/null)"; then
-        local st=""
-        for st in "${sock_targets[@]}"; do
-          if [ "${norm_addr}" = "${st}" ]; then
-            matched_isolated=1
-            break
+      if norm_addr="$(normalize_clean_path_lexical "${addr_path}" 2>/dev/null)" && ! is_protected_clean_path "${norm_addr}"; then
+        local addr_candidates=("${norm_addr}")
+        if command -v realpath >/dev/null 2>&1; then
+          local res_addr=""
+          res_addr="$(realpath -m -- "${norm_addr}" 2>/dev/null || true)"
+          if [ -n "${res_addr}" ] && [[ "${res_addr}" == /* ]]; then
+            if is_protected_clean_path "${res_addr}"; then
+              addr_candidates=()
+            elif [ "${res_addr}" != "${norm_addr}" ]; then
+              addr_candidates+=("${res_addr}")
+            fi
           fi
+        fi
+        local ac=""
+        local st=""
+        for ac in "${addr_candidates[@]+"${addr_candidates[@]}"}"; do
+          for st in "${sock_targets[@]}"; do
+            if [ "${ac}" = "${st}" ]; then
+              matched_isolated=1
+              break 2
+            fi
+          done
         done
       fi
     fi
 
     if [ -n "${bundle_val}" ] && [ "${#state_targets[@]}" -gt 0 ]; then
       local norm_bundle=""
-      if norm_bundle="$(normalize_clean_path_lexical "${bundle_val}" 2>/dev/null)"; then
-        local sd=""
-        for sd in "${state_targets[@]}"; do
-          if [[ "${norm_bundle}" == "${sd}/"* ]]; then
-            matched_isolated=1
-            break
+      if norm_bundle="$(normalize_clean_path_lexical "${bundle_val}" 2>/dev/null)" && ! is_protected_clean_path "${norm_bundle}"; then
+        local bundle_candidates=("${norm_bundle}")
+        if command -v realpath >/dev/null 2>&1; then
+          local res_bundle=""
+          res_bundle="$(realpath -m -- "${norm_bundle}" 2>/dev/null || true)"
+          if [ -n "${res_bundle}" ] && [[ "${res_bundle}" == /* ]]; then
+            if is_protected_clean_path "${res_bundle}"; then
+              bundle_candidates=()
+            elif [ "${res_bundle}" != "${norm_bundle}" ]; then
+              bundle_candidates+=("${res_bundle}")
+            fi
           fi
+        fi
+        local bc=""
+        local sd=""
+        for bc in "${bundle_candidates[@]+"${bundle_candidates[@]}"}"; do
+          for sd in "${state_targets[@]}"; do
+            if [[ "${bc}" == "${sd}/"* ]]; then
+              matched_isolated=1
+              break 2
+            fi
+          done
         done
       fi
     fi
@@ -637,7 +667,12 @@ cleanup_isolated_shims() {
   local raw_bin_dir="$1"
   local raw_sock="$2"
   local raw_state_dir="$3"
+  local proc_root="${SEALOS_PROC_ROOT:-/proc}"
 
+  local norm_bin_dir=""
+  if [ -n "${raw_bin_dir}" ]; then
+    norm_bin_dir="$(is_safe_clean_path "${raw_bin_dir}" 2>/dev/null || true)"
+  fi
   local norm_sock=""
   if [ -n "${raw_sock}" ]; then
     norm_sock="$(is_safe_clean_path "${raw_sock}" 2>/dev/null || true)"
@@ -687,21 +722,27 @@ cleanup_isolated_shims() {
     sleep 0.2
   done
 
-  alive=()
+  local kill_pids=()
   for pid in "${pids[@]}"; do
-    if kill -0 "${pid}" 2>/dev/null; then
-      alive+=("${pid}")
+    if ! kill -0 "${pid}" 2>/dev/null; then
+      continue
     fi
+    local cmdline_file="${proc_root}/${pid}/cmdline"
+    if ! read_proc_cmdline "${cmdline_file}" || ! shim_argv_matches_isolated_instance "${norm_bin_dir}" "${norm_sock}" "${norm_state_dir}" "${PROC_ARGV[@]}"; then
+      warn "Skip SIGKILL for PID ${pid}: process exited or cmdline no longer matches isolated containerd-shim."
+      continue
+    fi
+    kill_pids+=("${pid}")
   done
 
-  if [ "${#alive[@]}" -gt 0 ]; then
-    warn "Isolated containerd-shim PIDs did not exit after SIGTERM; sending SIGKILL: ${alive[*]}"
-    for pid in "${alive[@]}"; do
+  if [ "${#kill_pids[@]}" -gt 0 ]; then
+    warn "Isolated containerd-shim PIDs did not exit after SIGTERM; sending SIGKILL: ${kill_pids[*]}"
+    for pid in "${kill_pids[@]}"; do
       kill -KILL "${pid}" 2>/dev/null || true
     done
     for attempt in $(seq 1 5); do
       local still_alive=0
-      for pid in "${alive[@]}"; do
+      for pid in "${kill_pids[@]}"; do
         if kill -0 "${pid}" 2>/dev/null; then
           still_alive=1
           break
@@ -1178,13 +1219,17 @@ clean_from_manifest() {
       warn "Skip removing unsafe CRI state dir from manifest: ${MF_CRI_STATE_DIR}"
       had_unsafe=1
     elif [ "${MF_CRI_STATE_DIR_OWNED}" = "1" ]; then
-      umount_under_dir "CRI state dir" "${norm_state_dir}" || had_remove_error=1
-      rc=0
-      safe_remove_dir "CRI state dir" "${norm_state_dir}" || rc=$?
-      if [ "${rc}" -eq 1 ]; then
-        had_unsafe=1
-      elif [ "${rc}" -ne 0 ]; then
+      if umount_under_dir "CRI state dir" "${norm_state_dir}"; then
+        rc=0
+        safe_remove_dir "CRI state dir" "${norm_state_dir}" || rc=$?
+        if [ "${rc}" -eq 1 ]; then
+          had_unsafe=1
+        elif [ "${rc}" -ne 0 ]; then
+          had_remove_error=1
+        fi
+      else
         had_remove_error=1
+        warn "Skip removing CRI state dir because mountpoint(s) under it failed to unmount: ${norm_state_dir}"
       fi
     else
       logger "CRI state dir ${norm_state_dir} is shared (OWNED=0); unmounting only io.containerd.* subpaths and removing recorded socket files"
@@ -1199,7 +1244,7 @@ clean_from_manifest() {
           elif [ "${rc}" -ne 0 ]; then
             had_remove_error=1
           fi
-          if [ "${SEALOS_CLEAN_DRY_RUN:-0}" = "1" ] || [ -e "${norm_sock}.ttrpc" ] || [ -S "${norm_sock}.ttrpc" ]; then
+          if [ -e "${norm_sock}.ttrpc" ] || [ -L "${norm_sock}.ttrpc" ]; then
             rc=0
             safe_remove_file_under_dir "CRI ttrpc socket" "${norm_state_dir}" "${norm_sock}.ttrpc" || rc=$?
             if [ "${rc}" -eq 1 ]; then
@@ -1240,13 +1285,17 @@ clean_from_manifest() {
       warn "Skip removing unsafe CRI storage dir from manifest: ${MF_CRI_DATA_DIR}"
       had_unsafe=1
     elif [ "${MF_CRI_DATA_DIR_OWNED}" = "1" ]; then
-      umount_under_dir "CRI storage dir" "${norm_data_dir}" || had_remove_error=1
-      rc=0
-      safe_remove_dir "CRI storage dir" "${norm_data_dir}" || rc=$?
-      if [ "${rc}" -eq 1 ]; then
-        had_unsafe=1
-      elif [ "${rc}" -ne 0 ]; then
+      if umount_under_dir "CRI storage dir" "${norm_data_dir}"; then
+        rc=0
+        safe_remove_dir "CRI storage dir" "${norm_data_dir}" || rc=$?
+        if [ "${rc}" -eq 1 ]; then
+          had_unsafe=1
+        elif [ "${rc}" -ne 0 ]; then
+          had_remove_error=1
+        fi
+      else
         had_remove_error=1
+        warn "Skip removing CRI storage dir because mountpoint(s) under it failed to unmount: ${norm_data_dir}"
       fi
     else
       warn "Preserving non-owned CRI storage dir (pre-existing contents detected at install time): ${norm_data_dir}"
@@ -1386,18 +1435,34 @@ clean_legacy_fallback() {
   [ "${rc}" -eq 2 ] && had_remove_error=1
 
   if [ -n "${legacy_state_dir}" ] && is_safe_clean_path "${legacy_state_dir}" >/dev/null 2>&1; then
-    umount_under_dir "CRI state dir" "${legacy_state_dir}" || had_remove_error=1
+    if umount_under_dir "CRI state dir" "${legacy_state_dir}"; then
+      rc=0
+      safe_remove_parent_dir_of_file "CRI state dir" "${cri_sock}" || rc=$?
+      [ "${rc}" -eq 2 ] && had_remove_error=1
+    else
+      had_remove_error=1
+      warn "Skip removing CRI state dir because mountpoint(s) under it failed to unmount: ${legacy_state_dir}"
+    fi
+  else
+    rc=0
+    safe_remove_parent_dir_of_file "CRI state dir" "${cri_sock}" || rc=$?
+    [ "${rc}" -eq 2 ] && had_remove_error=1
   fi
-  rc=0
-  safe_remove_parent_dir_of_file "CRI state dir" "${cri_sock}" || rc=$?
-  [ "${rc}" -eq 2 ] && had_remove_error=1
 
   if is_safe_clean_path "${storage}" >/dev/null 2>&1; then
-    umount_under_dir "CRI storage dir" "${storage}" || had_remove_error=1
+    if umount_under_dir "CRI storage dir" "${storage}"; then
+      rc=0
+      safe_remove_dir "CRI storage dir" "${storage}" || rc=$?
+      [ "${rc}" -eq 2 ] && had_remove_error=1
+    else
+      had_remove_error=1
+      warn "Skip removing CRI storage dir because mountpoint(s) under it failed to unmount: ${storage}"
+    fi
+  else
+    rc=0
+    safe_remove_dir "CRI storage dir" "${storage}" || rc=$?
+    [ "${rc}" -eq 2 ] && had_remove_error=1
   fi
-  rc=0
-  safe_remove_dir "CRI storage dir" "${storage}" || rc=$?
-  [ "${rc}" -eq 2 ] && had_remove_error=1
 
   rc=0
   clean_cri_bin_dir "${cri_bin_dir}" || rc=$?

@@ -10,7 +10,7 @@
 # ------------------------------------------------------------------------------
 
 schema_version: 1
-updated_at: "2026-12-31"
+updated_at: "2027-01-01"
 
 # 默认目标构建架构
 architectures:
@@ -40,7 +40,7 @@ sealos_cli:
   upstream_repo: "https://github.com/labring/sealos"
   upstream_subdir: "lifecycle"
   baseline_version: "v5.2.0"
-  release_version: "v0.1.0-rc.3"   # 本仓库独立标准 SemVer 版本号（v0.x.y / v0.x.y-rc.N），不与官方 labring/sealos v5.x 版本号冲突
+  release_version: "v0.1.0-rc.4"   # 本仓库独立标准 SemVer 版本号（v0.x.y / v0.x.y-rc.N），不与官方 labring/sealos v5.x 版本号冲突
   upstream_commit: "dd56f304b8538356e1dceebd741be502aea69c1a"
   local_path: "cli"
   lvscare_image_repo: "lvscare"
@@ -54,6 +54,9 @@ sealos_cli:
     rootfs/guest 去重及离线仓库多架构 Manifest List/OCI Index 自动合并）；v0.1.0-rc.3 进一步补齐
     混部集群多架构 AppImage（如 Calico/Cilium/Helm/OpenEBS）自动多架构拉取、单架构优雅回退、
     MirrorRegistry 多架构合并同步、异构扩容自动补拉已装 AppImage 及 master0 单次分发/执行去重；
+    v0.1.0-rc.4 全量默认启用非侵入式隔离运行时 sealos-containerd（五独立隔离，与宿主机 Docker /
+    系统 containerd 零冲突共存），并新增精准端口与 CIDR 冲突预检、防火墙仅 WARN 提醒、节点本地
+    Install Manifest 所有权感知无损清理及 GPU 机器共存指南；
     发行版采用本仓库独立标准 SemVer（v0.x.y / v0.x.y-rc.N），不与官方 labring/sealos v5.x 版本号冲突。
     使用与分发严格遵守根目录 LICENSE.md（仅限内部业务或个人非商业使用）。
 

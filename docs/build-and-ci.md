@@ -8,7 +8,7 @@
 
 ### 1. CLI 独立 SemVer 与压缩包内容
 
-- **独立版本号**：本仓库 CLI 采用**独立标准 SemVer**（如预发布 **`v0.1.0-rc.3`** -> 正式版 `v0.1.0`，上游基线为 [`labring/sealos@v5.2.0`](https://github.com/labring/sealos)），不与官方 `labring/sealos` `v5.x` 版本号冲突。
+- **独立版本号**：本仓库 CLI 采用**独立标准 SemVer**（如预发布 **`v0.1.0-rc.4`** -> 正式版 `v0.1.0`，上游基线为 [`labring/sealos@v5.2.0`](https://github.com/labring/sealos)），不与官方 `labring/sealos` `v5.x` 版本号冲突。
 - **Release 资产命名**：
   - `sealos-k8s_<ver>_linux_<arch>.tar.gz`（支持 `amd64`、`arm64`）
   - `sealos-k8s_<ver>_checksums.txt`
@@ -31,13 +31,13 @@ ghcr.io/pokitpeng/sealos-k8s
 ```
 
 - **多架构集群镜像**：
-  - `ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.36.8`（以及 `v1.36.8-v5.2.0`、`v1.36.8-v0.1.0-rc.3`）
-  - `ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.35.12`（以及 `v1.35.12-v5.2.0`、`v1.35.12-v0.1.0-rc.3`）
-  - `ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.34.13`（以及 `v1.34.13-v5.2.0`、`v1.34.13-v0.1.0-rc.3`）
+  - `ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.36.8`（以及 `v1.36.8-v5.2.0`、`v1.36.8-v0.1.0-rc.4`）
+  - `ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.35.12`（以及 `v1.35.12-v5.2.0`、`v1.35.12-v0.1.0-rc.4`）
+  - `ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.34.13`（以及 `v1.34.13-v5.2.0`、`v1.34.13-v0.1.0-rc.4`）
 - **`lvscare` 镜像**：
-  - `ghcr.io/pokitpeng/sealos-k8s/lvscare:v0.1.0-rc.3`
-  - **预发布不覆盖 `latest`**：仅标准 3 段正式版（正则 `^v[0-9]+\.[0-9]+\.[0-9]+$`，如 `v0.1.0`）会同步更新 `lvscare:latest`；预发布版（如 `v0.1.0-rc.3`）不会覆盖 `latest`。
-- **生产锁定建议**：生产集群建议锁定带 CLI 版本后缀的不可变 Kubernetes 镜像 tag（如 `ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.36.8-v5.2.0` 或 `v1.36.8-v0.1.0-rc.3`），避免浮动标签受后续发布影响；已发布的 `v1.34.13` / `v1.35.12` / `v1.36.8`（以及 `v1.36.8-v5.2.0` 等）集群镜像均可直接配合 `v0.1.0-rc.3` CLI 使用。
+  - `ghcr.io/pokitpeng/sealos-k8s/lvscare:v0.1.0-rc.4`
+  - **预发布不覆盖 `latest`**：仅标准 3 段正式版（正则 `^v[0-9]+\.[0-9]+\.[0-9]+$`，如 `v0.1.0`）会同步更新 `lvscare:latest`；预发布版（如 `v0.1.0-rc.4`）不会覆盖 `latest`。
+- **生产锁定建议**：生产集群建议锁定带 CLI 版本后缀的不可变 Kubernetes 镜像 tag（如 `ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.36.8-v5.2.0` 或 `v1.36.8-v0.1.0-rc.4`），避免浮动标签受后续发布影响；已发布的 `v1.34.13` / `v1.35.12` / `v1.36.8`（以及 `v1.36.8-v5.2.0` 等）集群镜像均可直接配合 `v0.1.0-rc.4` CLI 使用。
 
 ### 3. 完整锁定版本矩阵
 
@@ -117,7 +117,7 @@ sudo ./scripts/build-rootfs.sh --minor v1.36 --arch amd64 --push
 
 - **常规校验**：PR 与 `push main` 仅执行 `go vet`、`go test -race` 与双架构 CLI 编译校验，**不会**覆盖或推送发布产物。
 - **自动发布**：推送 Git Tag（`v*`）或手动触发 `workflow_dispatch` 时，按开关执行：
-  - `publish-lvscare`（`publish_lvscare`，默认 `true`）：构建并推送多架构 `ghcr.io/pokitpeng/sealos-k8s/lvscare:<cli_version>`。仅标准 3 段正式版（`^v[0-9]+\.[0-9]+\.[0-9]+$`，如 `v0.1.0`）同步更新 `latest`；预发布版（如 `v0.1.0-rc.3`）不覆盖 `latest`。
+  - `publish-lvscare`（`publish_lvscare`，默认 `true`）：构建并推送多架构 `ghcr.io/pokitpeng/sealos-k8s/lvscare:<cli_version>`。仅标准 3 段正式版（`^v[0-9]+\.[0-9]+\.[0-9]+$`，如 `v0.1.0`）同步更新 `latest`；预发布版（如 `v0.1.0-rc.4`）不覆盖 `latest`。
   - `publish-release`（`publish_release`，默认 `true`）：打包并自动发布 GitHub Releases 资产（`sealos-k8s_<ver>_linux_amd64.tar.gz`、`sealos-k8s_<ver>_linux_arm64.tar.gz` 与 `sealos-k8s_<ver>_checksums.txt`），供用户免登录直接下载。预发布版自动标记为 `--prerelease --latest=false`，标准 3 段正式版自动标记为 `--latest`。
 - **Fail-Closed 防覆盖保护**：两个发布 Job 均内置防覆盖校验，默认禁止覆盖 GHCR 中已存在的同名版本 tag 或已存在的 GitHub Release 资产；如需显式覆盖，仅限通过 `workflow_dispatch` 手动勾选 `allow_overwrite=true`。
 

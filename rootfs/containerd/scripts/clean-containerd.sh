@@ -1367,6 +1367,22 @@ cleanup_systemd_service() {
   return 0
 }
 
+cleanup_kube_ipvs0() {
+  if ! command -v ip >/dev/null 2>&1; then
+    return 0
+  fi
+  if ! ip link show dev kube-ipvs0 >/dev/null 2>&1; then
+    return 0
+  fi
+  if [ "${SEALOS_CLEAN_DRY_RUN:-0}" = "1" ]; then
+    logger "[dry-run] would remove residual kube-ipvs0 interface"
+    return 0
+  fi
+  logger "Removing residual kube-ipvs0 interface"
+  ip link del kube-ipvs0 2>/dev/null || true
+  return 0
+}
+
 cleanup_ld_conf_file() {
   local raw_ld_conf="$1"
   local expected_ld_dir="$2"
@@ -1435,6 +1451,7 @@ clean_from_manifest() {
     shim_state_dir="${MF_CRI_STATE_DIR}"
   fi
   cleanup_isolated_shims "${MF_CRI_BIN_DIR}" "${MF_CRI_SOCK}" "${shim_state_dir}"
+  cleanup_kube_ipvs0
 
   # 4. Clean CRI config dir (OWNED=1 -> rm -rf; OWNED=0 -> precise recorded files + rmdir if empty)
   local norm_cfg_dir=""
@@ -1741,6 +1758,7 @@ clean_legacy_fallback() {
     legacy_state_dir="$(dirname "${norm_legacy_sock}")"
   fi
   cleanup_isolated_shims "${cri_bin_dir}" "${cri_sock}" "${legacy_state_dir}"
+  cleanup_kube_ipvs0
 
   rc=0
   safe_remove_parent_dir_of_file "CRI config dir" "${cri_config}" || rc=$?

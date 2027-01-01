@@ -195,6 +195,53 @@ func TestIsolatedCrictlAndKubeadmCommands(t *testing.T) {
 	if !strings.Contains(resetCmd, "--cri-socket 'unix:///run/sealos-containerd/containerd.sock'") {
 		t.Fatalf("buildResetNodeCommand() = %q, want isolated --cri-socket flag", resetCmd)
 	}
+	if strings.Contains(resetCmd, "rm -rf /etc/cni") {
+		t.Fatalf("buildResetNodeCommand() = %q, must not delete /etc/cni directory itself", resetCmd)
+	}
+	const wantCNIClean = "(if [ -d /etc/cni/net.d ]; then find /etc/cni/net.d -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +; fi)"
+	if !strings.Contains(resetCmd, wantCNIClean) {
+		t.Fatalf("buildResetNodeCommand() = %q, want safe /etc/cni/net.d content cleanup %q", resetCmd, wantCNIClean)
+	}
+}
+
+func TestBuildResetNodeCommandPreservesCNIDir(t *testing.T) {
+	const wantCNIClean = "(if [ -d /etc/cni/net.d ]; then find /etc/cni/net.d -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +; fi)"
+
+	cases := []struct {
+		name    string
+		cluster *v2.Cluster
+	}{
+		{
+			name:    "isolated CRI cluster",
+			cluster: newIsolatedCluster(),
+		},
+		{
+			name: "default cluster without isolated CRI env",
+			cluster: &v2.Cluster{
+				Spec: v2.ClusterSpec{
+					Hosts: []v2.Host{{Roles: []string{v2.MASTER}, IPS: []string{"192.168.1.10:22"}}},
+				},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.cluster.Name = "default"
+			rt := &KubeadmRuntime{
+				cluster:       tc.cluster,
+				kubeadmConfig: types.NewKubeadmConfig(),
+				pathResolver:  constants.NewPathResolver(tc.cluster.Name),
+			}
+			resetCmd := rt.buildResetNodeCommand()
+			if strings.Contains(resetCmd, "rm -rf /etc/cni") {
+				t.Fatalf("buildResetNodeCommand() = %q, must never remove /etc/cni or /etc/cni/net.d directory itself", resetCmd)
+			}
+			if !strings.Contains(resetCmd, wantCNIClean) {
+				t.Fatalf("buildResetNodeCommand() = %q, want in-place /etc/cni/net.d content cleanup %q", resetCmd, wantCNIClean)
+			}
+		})
+	}
 }
 
 func TestBuildResetNodeCommandEmptyAndSpecialPaths(t *testing.T) {

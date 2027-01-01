@@ -7,7 +7,7 @@
 ## 核心特性
 
 - **现代 Kubernetes 与非侵入式隔离运行时栈**：聚焦 Kubernetes `v1.34` ~ `v1.36`，默认采用**五独立隔离**的 `sealos-containerd` 2.x（`version = 3`）+ `cgroup v2`，与宿主机存量 Docker / 系统 `containerd.service` 零冲突共存，支持精准冲突预检、防火墙仅预检提醒与无损 `sealos reset`。
-- **独立 SemVer CLI**：基于 `labring/sealos@v5.2.0` 生命周期源码（`cli/`）独立发布标准 SemVer（当前 **`v0.1.0-rc.4`**），包内 4 个二进制保留 `sealos` / `sealctl` / `image-cri-shim` / `lvscare` 原名以兼容现有脚本。
+- **独立 SemVer CLI**：基于 `labring/sealos@v5.2.0` 生命周期源码（`cli/`）独立发布标准 SemVer（当前 **`v0.1.0-rc.5`**），包内 4 个二进制保留 `sealos` / `sealctl` / `image-cri-shim` / `lvscare` 原名以兼容现有脚本。
 - **单集群 `amd64 + arm64` 混部与多架构 `AppImage`**：原生支持跨架构交付、异构节点扩缩容，以及多架构集群镜像与 `AppImage` 自动按 digest 拉取并在 `sealos.hub:5000` 合并为标准 Manifest List。
 - **内置 kubelet NUMA TopologyManager 基线**：默认开启 `best-effort` + `container` + `prefer-closest-numa-nodes: "true"`，优化多卡 GPU/RDMA 节点拓扑亲和性，单 NUMA 零副作用且自动兼容 `< v1.28.0`。
 - **零 `labring-actions/cache` 依赖**：由 [`versions.yaml`](./versions.yaml) 作为单一事实来源，直接从 `dl.k8s.io` 与 GitHub Releases 拉取官方静态资产完成多架构构建。
@@ -16,7 +16,7 @@
 
 ## 版本与镜像速查
 
-主镜像仓库：`ghcr.io/pokitpeng/sealos-k8s` ｜ 当前 CLI 版本：**`v0.1.0-rc.4`**（上游基线 `v5.2.0`，完整清单见 [`versions.yaml`](./versions.yaml)）
+主镜像仓库：`ghcr.io/pokitpeng/sealos-k8s` ｜ 当前 CLI 版本：**`v0.1.0-rc.5`**（上游基线 `v5.2.0`，完整清单见 [`versions.yaml`](./versions.yaml)）
 
 | Kubernetes 版本 | 集群镜像（多架构） | 运行时与内置组件 | 支持架构 |
 | --- | --- | --- | --- |
@@ -24,7 +24,7 @@
 | `v1.35.12` | `ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.35.12` | `containerd v2.4.4` + `runc v1.6.1` + `registry v2.8.3`（`cgroup v2`） | `linux/amd64`, `linux/arm64` |
 | `v1.36.8` | `ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.36.8` | `containerd v2.4.4` + `runc v1.6.1` + `registry v2.8.3`（`cgroup v2`） | `linux/amd64`, `linux/arm64` |
 
-> 生产集群建议锁定带 CLI 版本后缀的不可变 tag（如 `kubernetes:v1.36.8-v5.2.0` 或 `kubernetes:v1.36.8-v0.1.0-rc.4`）；`lvscare` 镜像位于 `ghcr.io/pokitpeng/sealos-k8s/lvscare:v0.1.0-rc.4`。
+> 生产集群建议锁定带 CLI 版本后缀的不可变 tag（如 `kubernetes:v1.36.8-v5.2.0` 或 `kubernetes:v1.36.8-v0.1.0-rc.5`）；`lvscare` 镜像位于 `ghcr.io/pokitpeng/sealos-k8s/lvscare:v0.1.0-rc.5`。
 
 ---
 
@@ -35,7 +35,7 @@
 无需登录 GitHub，直接从 [GitHub Releases](https://github.com/pokitpeng/sealos-k8s/releases) 下载对应架构压缩包并校验 SHA256：
 
 ```bash
-CLI_VER="v0.1.0-rc.4"
+CLI_VER="v0.1.0-rc.5"
 ARCH="amd64"  # 或 arm64
 
 curl -fsSLO "https://github.com/pokitpeng/sealos-k8s/releases/download/${CLI_VER}/sealos-k8s_${CLI_VER}_linux_${ARCH}.tar.gz"

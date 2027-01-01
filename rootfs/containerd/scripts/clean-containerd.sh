@@ -15,7 +15,8 @@
 #
 # Modified for sealos-k8s: node-local install manifest as primary source of truth,
 # non-destructive ownership-aware isolated cleanup for sealos-containerd only,
-# with graceful isolated crictl cleanup, precise isolated shim termination,
+# with graceful isolated crictl cleanup, precise isolated shim + descendant tree
+# termination (with (pid, starttime) PID-reuse verification before SIGKILL),
 # reverse-order isolated mountpoint unmounting, rm failure preservation of manifest,
 # strict path normalization, traversal rejection, and protected directory blacklist.
 
@@ -120,6 +121,31 @@ is_protected_clean_path() {
       return 0
     fi
   done
+
+  # If a host runtime directory itself is a symlink (e.g. /var/lib/containerd -> /data/containerd
+  # on GPU hosts), also protect its resolved target tree so indirect symlinks or
+  # direct references to the backing host runtime path are always rejected.
+  if command -v realpath >/dev/null 2>&1; then
+    local host_link=""
+    local host_target=""
+    for host_link in \
+      "/var/lib/docker" \
+      "/var/lib/containerd" \
+      "/etc/docker" \
+      "/etc/containerd" \
+      "/run/containerd" \
+      "/run/docker"
+    do
+      if [ -L "${host_link}" ]; then
+        host_target="$(realpath -m -- "${host_link}" 2>/dev/null || true)"
+        if [ -n "${host_target}" ] && [ "${host_target}" != "/" ]; then
+          if [ "${p}" = "${host_target}" ] || [[ "${p}" == "${host_target}/"* ]]; then
+            return 0
+          fi
+        fi
+      fi
+    done
+  fi
 
   return 1
 }
@@ -552,60 +578,70 @@ shim_argv_matches_isolated_instance() {
         ;;
     esac
 
-    if [ -n "${addr_val}" ] && [ "${#sock_targets[@]}" -gt 0 ]; then
+    if [ -n "${addr_val}" ]; then
       local addr_path="${addr_val#unix://}"
       local norm_addr=""
-      if norm_addr="$(normalize_clean_path_lexical "${addr_path}" 2>/dev/null)" && ! is_protected_clean_path "${norm_addr}"; then
+      if norm_addr="$(normalize_clean_path_lexical "${addr_path}" 2>/dev/null)"; then
+        if is_protected_clean_path "${norm_addr}"; then
+          return 1
+        fi
         local addr_candidates=("${norm_addr}")
         if command -v realpath >/dev/null 2>&1; then
           local res_addr=""
           res_addr="$(realpath -m -- "${norm_addr}" 2>/dev/null || true)"
           if [ -n "${res_addr}" ] && [[ "${res_addr}" == /* ]]; then
             if is_protected_clean_path "${res_addr}"; then
-              addr_candidates=()
+              return 1
             elif [ "${res_addr}" != "${norm_addr}" ]; then
               addr_candidates+=("${res_addr}")
             fi
           fi
         fi
-        local ac=""
-        local st=""
-        for ac in "${addr_candidates[@]+"${addr_candidates[@]}"}"; do
-          for st in "${sock_targets[@]}"; do
-            if [ "${ac}" = "${st}" ]; then
-              matched_isolated=1
-              break 2
-            fi
+        if [ "${#sock_targets[@]}" -gt 0 ]; then
+          local ac=""
+          local st=""
+          for ac in "${addr_candidates[@]+"${addr_candidates[@]}"}"; do
+            for st in "${sock_targets[@]}"; do
+              if [ "${ac}" = "${st}" ]; then
+                matched_isolated=1
+                break 2
+              fi
+            done
           done
-        done
+        fi
       fi
     fi
 
-    if [ -n "${bundle_val}" ] && [ "${#state_targets[@]}" -gt 0 ]; then
+    if [ -n "${bundle_val}" ]; then
       local norm_bundle=""
-      if norm_bundle="$(normalize_clean_path_lexical "${bundle_val}" 2>/dev/null)" && ! is_protected_clean_path "${norm_bundle}"; then
+      if norm_bundle="$(normalize_clean_path_lexical "${bundle_val}" 2>/dev/null)"; then
+        if is_protected_clean_path "${norm_bundle}"; then
+          return 1
+        fi
         local bundle_candidates=("${norm_bundle}")
         if command -v realpath >/dev/null 2>&1; then
           local res_bundle=""
           res_bundle="$(realpath -m -- "${norm_bundle}" 2>/dev/null || true)"
           if [ -n "${res_bundle}" ] && [[ "${res_bundle}" == /* ]]; then
             if is_protected_clean_path "${res_bundle}"; then
-              bundle_candidates=()
+              return 1
             elif [ "${res_bundle}" != "${norm_bundle}" ]; then
               bundle_candidates+=("${res_bundle}")
             fi
           fi
         fi
-        local bc=""
-        local sd=""
-        for bc in "${bundle_candidates[@]+"${bundle_candidates[@]}"}"; do
-          for sd in "${state_targets[@]}"; do
-            if [[ "${bc}" == "${sd}/"* ]]; then
-              matched_isolated=1
-              break 2
-            fi
+        if [ "${#state_targets[@]}" -gt 0 ]; then
+          local bc=""
+          local sd=""
+          for bc in "${bundle_candidates[@]+"${bundle_candidates[@]}"}"; do
+            for sd in "${state_targets[@]}"; do
+              if [[ "${bc}" == "${sd}/"* ]]; then
+                matched_isolated=1
+                break 2
+              fi
+            done
           done
-        done
+        fi
       fi
     fi
 
@@ -663,6 +699,238 @@ find_isolated_shim_pids() {
   done
 }
 
+PROC_STAT_STATE=""
+PROC_STAT_PPID=""
+PROC_STAT_STARTTIME=""
+read_proc_stat_info() {
+  local stat_file="$1"
+  PROC_STAT_STATE=""
+  PROC_STAT_PPID=""
+  PROC_STAT_STARTTIME=""
+  [ -r "${stat_file}" ] || return 1
+  local content=""
+  {
+    IFS= read -r -d '' content <"${stat_file}"
+  } 2>/dev/null || true
+  [ -n "${content}" ] || return 1
+  [[ "${content}" == *"("*")"* ]] || return 1
+  # Field 2 is "(comm)" which may contain spaces, parentheses, or newlines.
+  # Strip through the last ")" so field 3 (state), field 4 (ppid), and
+  # field 22 (starttime) map to 0-based indices 0, 1, and 19.
+  local after_comm="${content##*)}"
+  after_comm="${after_comm#"${after_comm%%[![:space:]]*}"}"
+  local fields=()
+  IFS=$' \t\n' read -r -a fields <<<"${after_comm}" || return 1
+  [ "${#fields[@]}" -ge 20 ] || return 1
+  local state="${fields[0]}"
+  local ppid="${fields[1]}"
+  local starttime="${fields[19]}"
+  [[ "${ppid}" =~ ^[0-9]+$ ]] || return 1
+  [[ "${starttime}" =~ ^[0-9]+$ ]] || return 1
+  PROC_STAT_STATE="${state}"
+  PROC_STAT_PPID="${ppid}"
+  PROC_STAT_STARTTIME="${starttime}"
+  return 0
+}
+
+proc_cmdline_is_safe_non_host() {
+  local cmdline_file="$1"
+  if ! read_proc_cmdline "${cmdline_file}"; then
+    return 1
+  fi
+  local item=""
+  for item in "${PROC_ARGV[@]}"; do
+    if arg_mentions_host_runtime "${item}"; then
+      return 1
+    fi
+  done
+  return 0
+}
+
+is_pid_live() {
+  local proc_root="$1"
+  local pid="$2"
+  if ! kill -0 "${pid}" 2>/dev/null; then
+    return 1
+  fi
+  if read_proc_stat_info "${proc_root}/${pid}/stat" && [ "${PROC_STAT_STATE}" = "Z" ]; then
+    return 1
+  fi
+  return 0
+}
+
+ISOLATED_DESC_PIDS=()
+ISOLATED_DESC_STARTTIMES=()
+collect_isolated_shim_descendants() {
+  local proc_root="$1"
+  shift
+  ISOLATED_DESC_PIDS=()
+  ISOLATED_DESC_STARTTIMES=()
+  [ "$#" -gt 0 ] || return 0
+
+  local -A excluded_pids=()
+  excluded_pids["1"]=1
+  excluded_pids["$$"]=1
+  excluded_pids["${BASHPID:-$$}"]=1
+
+  local walk_root=""
+  for walk_root in "${proc_root}" "/proc"; do
+    [ -d "${walk_root}" ] || continue
+    local seed=""
+    for seed in "${BASHPID:-$$}" "$$"; do
+      local cur="${seed}"
+      local hops=0
+      while [ -n "${cur}" ] && [ "${hops}" -lt 256 ]; do
+        excluded_pids["${cur}"]=1
+        if [ "${cur}" = "1" ] || [ "${cur}" = "0" ]; then
+          break
+        fi
+        if ! read_proc_stat_info "${walk_root}/${cur}/stat"; then
+          break
+        fi
+        local next_ppid="${PROC_STAT_PPID}"
+        if [ -z "${next_ppid}" ] || [ "${next_ppid}" = "${cur}" ] || [ "${next_ppid}" = "0" ]; then
+          break
+        fi
+        if [ -n "${excluded_pids[${next_ppid}]:-}" ]; then
+          break
+        fi
+        cur="${next_ppid}"
+        hops=$((hops + 1))
+      done
+    done
+    [ "${walk_root}" = "/proc" ] && break
+  done
+
+  local -A is_shim=()
+  local queue=()
+  local spid=""
+  for spid in "$@"; do
+    [[ "${spid}" =~ ^[0-9]+$ ]] || continue
+    if [ -n "${excluded_pids[${spid}]:-}" ]; then
+      continue
+    fi
+    if [ -z "${is_shim[${spid}]:-}" ]; then
+      is_shim["${spid}"]=1
+      queue+=("${spid}")
+    fi
+  done
+  [ "${#queue[@]}" -gt 0 ] || return 0
+
+  local -A proc_children=()
+  local -A proc_start=()
+  local -A proc_state=()
+  local stat_file=""
+  local pid_dir=""
+  local pid=""
+  for stat_file in "${proc_root}"/[0-9]*/stat; do
+    [ -r "${stat_file}" ] || continue
+    pid_dir="${stat_file%/stat}"
+    pid="${pid_dir##*/}"
+    [[ "${pid}" =~ ^[0-9]+$ ]] || continue
+    if ! read_proc_stat_info "${stat_file}"; then
+      continue
+    fi
+    proc_start["${pid}"]="${PROC_STAT_STARTTIME}"
+    proc_state["${pid}"]="${PROC_STAT_STATE}"
+    if [ -n "${proc_children[${PROC_STAT_PPID}]:-}" ]; then
+      proc_children["${PROC_STAT_PPID}"]+=" ${pid}"
+    else
+      proc_children["${PROC_STAT_PPID}"]="${pid}"
+    fi
+  done
+
+  local -A seen_desc=()
+  local q_idx=0
+  while [ "${q_idx}" -lt "${#queue[@]}" ]; do
+    local parent="${queue[q_idx]}"
+    q_idx=$((q_idx + 1))
+    local children_str="${proc_children[${parent}]:-}"
+    [ -n "${children_str}" ] || continue
+    local children_arr=()
+    IFS=' ' read -r -a children_arr <<<"${children_str}"
+    local child=""
+    for child in "${children_arr[@]+"${children_arr[@]}"}"; do
+      [ -n "${child}" ] || continue
+      if [ -n "${seen_desc[${child}]:-}" ] || [ -n "${is_shim[${child}]:-}" ]; then
+        continue
+      fi
+      seen_desc["${child}"]=1
+      if [ -n "${excluded_pids[${child}]:-}" ]; then
+        continue
+      fi
+      if [ "${proc_state[${child}]:-}" = "Z" ]; then
+        continue
+      fi
+      if ! proc_cmdline_is_safe_non_host "${proc_root}/${child}/cmdline"; then
+        warn "Skip isolated shim descendant PID ${child}: cmdline unreadable or references host runtime."
+        continue
+      fi
+      ISOLATED_DESC_PIDS+=("${child}")
+      ISOLATED_DESC_STARTTIMES+=("${proc_start[${child}]}")
+      queue+=("${child}")
+    done
+  done
+}
+
+verify_descendant_before_sigkill() {
+  local proc_root="$1"
+  local pid="$2"
+  local expected_starttime="$3"
+
+  if ! is_pid_live "${proc_root}" "${pid}"; then
+    return 1
+  fi
+  if ! read_proc_stat_info "${proc_root}/${pid}/stat"; then
+    warn "Skip SIGKILL for descendant PID ${pid}: failed to read /proc stat."
+    return 1
+  fi
+  if [ "${PROC_STAT_STATE}" = "Z" ]; then
+    return 1
+  fi
+  if [ -z "${expected_starttime}" ] || [ "${PROC_STAT_STARTTIME}" != "${expected_starttime}" ]; then
+    warn "Skip SIGKILL for descendant PID ${pid}: starttime changed (${expected_starttime:-unset} -> ${PROC_STAT_STARTTIME}), possible PID reuse."
+    return 1
+  fi
+  if ! proc_cmdline_is_safe_non_host "${proc_root}/${pid}/cmdline"; then
+    warn "Skip SIGKILL for descendant PID ${pid}: cmdline unreadable or references host runtime."
+    return 1
+  fi
+  return 0
+}
+
+verify_shim_before_sigkill() {
+  local proc_root="$1"
+  local pid="$2"
+  local expected_starttime="$3"
+  local norm_bin_dir="$4"
+  local norm_sock="$5"
+  local norm_state_dir="$6"
+
+  if ! is_pid_live "${proc_root}" "${pid}"; then
+    return 1
+  fi
+  if [ -n "${expected_starttime}" ]; then
+    if ! read_proc_stat_info "${proc_root}/${pid}/stat"; then
+      warn "Skip SIGKILL for PID ${pid}: failed to read /proc stat."
+      return 1
+    fi
+    if [ "${PROC_STAT_STATE}" = "Z" ]; then
+      return 1
+    fi
+    if [ "${PROC_STAT_STARTTIME}" != "${expected_starttime}" ]; then
+      warn "Skip SIGKILL for PID ${pid}: starttime changed (${expected_starttime} -> ${PROC_STAT_STARTTIME}), possible PID reuse."
+      return 1
+    fi
+  fi
+  local cmdline_file="${proc_root}/${pid}/cmdline"
+  if ! read_proc_cmdline "${cmdline_file}" || ! shim_argv_matches_isolated_instance "${norm_bin_dir}" "${norm_sock}" "${norm_state_dir}" "${PROC_ARGV[@]}"; then
+    warn "Skip SIGKILL for PID ${pid}: process exited or cmdline no longer matches isolated containerd-shim."
+    return 1
+  fi
+  return 0
+}
+
 cleanup_isolated_shims() {
   local raw_bin_dir="$1"
   local raw_sock="$2"
@@ -687,63 +955,107 @@ cleanup_isolated_shims() {
     return 0
   fi
 
-  local pids=()
+  local shim_pids=()
   local pid=""
   while IFS= read -r pid; do
-    [ -n "${pid}" ] && pids+=("${pid}")
+    [ -n "${pid}" ] && shim_pids+=("${pid}")
   done < <(find_isolated_shim_pids "${raw_bin_dir}" "${raw_sock}" "${raw_state_dir}")
 
-  if [ "${#pids[@]}" -eq 0 ]; then
+  if [ "${#shim_pids[@]}" -eq 0 ]; then
     return 0
   fi
+
+  local -A shim_start=()
+  for pid in "${shim_pids[@]}"; do
+    if read_proc_stat_info "${proc_root}/${pid}/stat"; then
+      shim_start["${pid}"]="${PROC_STAT_STARTTIME}"
+    fi
+  done
+
+  collect_isolated_shim_descendants "${proc_root}" "${shim_pids[@]}"
+  local desc_pids=("${ISOLATED_DESC_PIDS[@]+"${ISOLATED_DESC_PIDS[@]}"}")
+  local -A desc_start=()
+  local idx=0
+  while [ "${idx}" -lt "${#ISOLATED_DESC_PIDS[@]}" ]; do
+    desc_start["${ISOLATED_DESC_PIDS[idx]}"]="${ISOLATED_DESC_STARTTIMES[idx]}"
+    idx=$((idx + 1))
+  done
 
   if [ "${SEALOS_CLEAN_DRY_RUN:-0}" = "1" ]; then
-    logger "[dry-run] would terminate isolated containerd-shim PIDs: ${pids[*]}"
+    logger "[dry-run] would terminate isolated containerd-shim PIDs: ${shim_pids[*]}"
+    if [ "${#desc_pids[@]}" -gt 0 ]; then
+      logger "[dry-run] would terminate isolated containerd-shim descendant PIDs: ${desc_pids[*]}"
+    fi
     return 0
   fi
 
-  logger "Terminating isolated containerd-shim PIDs (${norm_sock:-${norm_state_dir}}): ${pids[*]}"
-  for pid in "${pids[@]}"; do
+  local rev_desc_pids=()
+  if [ "${#desc_pids[@]}" -gt 0 ]; then
+    local r_idx=$(( ${#desc_pids[@]} - 1 ))
+    while [ "${r_idx}" -ge 0 ]; do
+      rev_desc_pids+=("${desc_pids[r_idx]}")
+      r_idx=$((r_idx - 1))
+    done
+  fi
+
+  logger "Terminating isolated containerd-shim PIDs (${norm_sock:-${norm_state_dir}}): ${shim_pids[*]}"
+  if [ "${#desc_pids[@]}" -gt 0 ]; then
+    logger "Terminating isolated containerd-shim descendant PIDs (${norm_sock:-${norm_state_dir}}): ${desc_pids[*]}"
+  fi
+
+  for pid in "${rev_desc_pids[@]+"${rev_desc_pids[@]}"}"; do
+    kill -TERM "${pid}" 2>/dev/null || true
+  done
+  for pid in "${shim_pids[@]}"; do
     kill -TERM "${pid}" 2>/dev/null || true
   done
 
   local attempt=0
-  local alive=()
+  local still_alive=0
   for attempt in $(seq 1 15); do
-    alive=()
-    for pid in "${pids[@]}"; do
-      if kill -0 "${pid}" 2>/dev/null; then
-        alive+=("${pid}")
+    still_alive=0
+    for pid in "${rev_desc_pids[@]+"${rev_desc_pids[@]}"}" "${shim_pids[@]}"; do
+      if is_pid_live "${proc_root}" "${pid}"; then
+        still_alive=1
+        break
       fi
     done
-    if [ "${#alive[@]}" -eq 0 ]; then
+    if [ "${still_alive}" -eq 0 ]; then
       return 0
     fi
     sleep 0.2
   done
 
-  local kill_pids=()
-  for pid in "${pids[@]}"; do
-    if ! kill -0 "${pid}" 2>/dev/null; then
+  # Re-verify each surviving process IN PLACE right before sending SIGKILL
+  # (checks (pid, starttime) against PID reuse and host-runtime exclusion).
+  local killed_pids=()
+  for pid in "${rev_desc_pids[@]+"${rev_desc_pids[@]}"}"; do
+    if ! is_pid_live "${proc_root}" "${pid}"; then
       continue
     fi
-    local cmdline_file="${proc_root}/${pid}/cmdline"
-    if ! read_proc_cmdline "${cmdline_file}" || ! shim_argv_matches_isolated_instance "${norm_bin_dir}" "${norm_sock}" "${norm_state_dir}" "${PROC_ARGV[@]}"; then
-      warn "Skip SIGKILL for PID ${pid}: process exited or cmdline no longer matches isolated containerd-shim."
-      continue
+    if verify_descendant_before_sigkill "${proc_root}" "${pid}" "${desc_start[${pid}]:-}"; then
+      warn "Isolated containerd-shim descendant PID ${pid} did not exit after SIGTERM; sending SIGKILL."
+      kill -KILL "${pid}" 2>/dev/null || true
+      killed_pids+=("${pid}")
     fi
-    kill_pids+=("${pid}")
   done
 
-  if [ "${#kill_pids[@]}" -gt 0 ]; then
-    warn "Isolated containerd-shim PIDs did not exit after SIGTERM; sending SIGKILL: ${kill_pids[*]}"
-    for pid in "${kill_pids[@]}"; do
+  for pid in "${shim_pids[@]}"; do
+    if ! is_pid_live "${proc_root}" "${pid}"; then
+      continue
+    fi
+    if verify_shim_before_sigkill "${proc_root}" "${pid}" "${shim_start[${pid}]:-}" "${norm_bin_dir}" "${norm_sock}" "${norm_state_dir}"; then
+      warn "Isolated containerd-shim PID ${pid} did not exit after SIGTERM; sending SIGKILL."
       kill -KILL "${pid}" 2>/dev/null || true
-    done
+      killed_pids+=("${pid}")
+    fi
+  done
+
+  if [ "${#killed_pids[@]}" -gt 0 ]; then
     for attempt in $(seq 1 5); do
-      local still_alive=0
-      for pid in "${kill_pids[@]}"; do
-        if kill -0 "${pid}" 2>/dev/null; then
+      still_alive=0
+      for pid in "${killed_pids[@]}"; do
+        if is_pid_live "${proc_root}" "${pid}"; then
           still_alive=1
           break
         fi

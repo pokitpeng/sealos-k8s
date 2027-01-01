@@ -59,6 +59,7 @@
   - 迁入精简版 `rootfs/`（`containerd/`、`k8s/`、`registry/`），完成 `containerd 2.x` `version = 3`、`certs.d` Basic Auth 与 K8s `v1.34~v1.36` kubelet 配置适配；落地 `scripts/` 与 `.github/workflows/` 多架构 CI/CD 流水线。
   - 完成 **`v1.34.13`、`v1.35.12`、`v1.36.8`** 多架构集群镜像正式发布，以及 CLI `v0.1.0-rc.1` ~ `v0.1.0-rc.3` 的 **kubelet NUMA TopologyManager 基线**、**单集群 `amd64 + arm64` 混部**、**多架构 `AppImage` 自动合并**与**异构扩容**实机端到端验证。
   - 在 CLI **`v0.1.0-rc.4`** 中全量默认启用非侵入式隔离运行时 `sealos-containerd`（五独立隔离，与宿主机 Docker / 系统 `containerd.service` 零冲突共存），并补齐精准端口与 CIDR 冲突预检、防火墙仅 `WARN` 提醒、节点本地 Install Manifest 所有权感知无损清理及 GPU 机器共存指南。
+  - 在 CLI **`v0.1.0-rc.5`** 中修复 `sealos reset` 保留 `/etc/cni/net.d` 目录本身（避免宿主机 `containerd 2.x` 与隔离 `sealos-containerd` 因 CRI CNI 目录 inotify 监听异常退出），并补齐 `clean-containerd.sh` 隔离容器/shim 子进程树（含 `(pid, starttime)` 防 PID 复用校验）及挂载点零残留清理加固。
 - **Phase 3 — 常用插件收编与正式版发布（进行中 / 规划中）**：
   - 按需收编常用 `addons/` 离线集群镜像定义（如 Cilium / Calico、Helm、Ingress、Local Path 等）。
   - 完成稳定性收敛并发布 CLI **`v0.1.0`** 正式版与对应长期维护镜像。

@@ -12,9 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 //
-// Modified Notice (sealos-k8s, 2026-12-31):
+// Modified Notice (sealos-k8s, 2026-12-31, updated 2027-01-01):
 // - Pass --cri-socket and isolated CRI bin PATH to kubeadm reset so host Docker
 //   or system containerd is never touched during sealos reset.
+// - Empty /etc/cni/net.d contents without deleting /etc/cni or /etc/cni/net.d
+//   directories themselves, preventing host containerd 2.x and isolated
+//   sealos-containerd from exiting on CRI CNI conf dir inotify removal errors.
 
 package kubernetes
 
@@ -32,7 +35,7 @@ const (
 	removeKubeConfig        = "rm -rf $HOME/.kube"
 	remoteCleanMasterOrNode = `if which kubeadm;then kubeadm reset -f %s;fi && ` + cleanKubernetesFiles
 	cleanKubernetesFiles    = `rm -rf /etc/kubernetes/ && \
-rm -rf /etc/cni && rm -rf /opt/cni && \
+(if [ -d /etc/cni/net.d ]; then find /etc/cni/net.d -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +; fi) && rm -rf /opt/cni && \
 rm -rf /var/lib/sealos/control-plane-mode && \
 rm -rf %s && (ip link delete kube-ipvs0 >/dev/null 2>&1 || true)
 `

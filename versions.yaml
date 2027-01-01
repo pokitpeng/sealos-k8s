@@ -40,7 +40,7 @@ sealos_cli:
   upstream_repo: "https://github.com/labring/sealos"
   upstream_subdir: "lifecycle"
   baseline_version: "v5.2.0"
-  release_version: "v0.1.0-rc.5"   # 本仓库独立标准 SemVer 版本号（v0.x.y / v0.x.y-rc.N），不与官方 labring/sealos v5.x 版本号冲突
+  release_version: "v0.1.0-rc.6"   # 本仓库独立标准 SemVer 版本号（v0.x.y / v0.x.y-rc.N），不与官方 labring/sealos v5.x 版本号冲突
   upstream_commit: "dd56f304b8538356e1dceebd741be502aea69c1a"
   local_path: "cli"
   lvscare_image_repo: "lvscare"
@@ -59,7 +59,9 @@ sealos_cli:
     Install Manifest 所有权感知无损清理及 GPU 机器共存指南；v0.1.0-rc.5 修复 reset 保留
     /etc/cni/net.d 目录避免宿主机 containerd 2.x 与隔离 sealos-containerd 因 inotify 监听退出，
     补齐隔离容器/shim 子进程树（含防 PID 复用校验）及挂载点零残留清理与节点本地 Install Manifest
-    安全加固；
+    安全加固；v0.1.0-rc.6 支持混合架构 amd64 + arm64 逐 minor 平滑滚动升级、PreProcess 事务回滚
+    防止被拒镜像污染 Clusterfile、实例级环境变量白名单继承、changeCRIVersion 守卫避免 v1.34+
+    无谓重启，以及 90-sealos-k8s.conf floor 内核基线加固与 kube-ipvs0 自动清理；
     发行版采用本仓库独立标准 SemVer（v0.x.y / v0.x.y-rc.N），不与官方 labring/sealos v5.x 版本号冲突。
     使用与分发严格遵守根目录 LICENSE.md（仅限内部业务或个人非商业使用）。
 

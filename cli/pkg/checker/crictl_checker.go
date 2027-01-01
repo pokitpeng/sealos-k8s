@@ -16,6 +16,10 @@ limitations under the License.
 Modified Notice (sealos-k8s, 2026-12-31):
 - Prefer isolated /opt/sealos-cri/bin/crictl and /etc/sealos-containerd/crictl.yaml
   in CRICtlChecker without requiring modifications to host /etc/crictl.yaml.
+Modified Notice (sealos-k8s, 2027-01-01):
+- Derive isolated crictl config and binary paths from cluster.GetCRIConfig() and
+  cluster.GetCRIBinDir() without silently falling back to host /etc/crictl.yaml,
+  and shell-quote command arguments.
 */
 
 package checker
@@ -25,6 +29,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 
@@ -63,6 +68,59 @@ type CRICtlStatus struct {
 	Error               string
 }
 
+const (
+	defaultIsolatedCRIConfigDir = "/etc/sealos-containerd"
+	defaultIsolatedCRIBinDir    = "/opt/sealos-cri/bin"
+	legacyCRICtlConfig          = "/etc/crictl.yaml"
+)
+
+func isIsolatedCRICluster(cluster *v2.Cluster) bool {
+	if cluster == nil {
+		return false
+	}
+	return cluster.GetCRIConfig() != "" || cluster.GetCRIEndpoint() != "" || cluster.GetCRIBinDir() != ""
+}
+
+func resolveCRICtlConfigPath(cluster *v2.Cluster) string {
+	if cluster != nil {
+		if criCfg := cluster.GetCRIConfig(); criCfg != "" {
+			return filepath.Join(filepath.Dir(criCfg), "crictl.yaml")
+		}
+		if isIsolatedCRICluster(cluster) {
+			return filepath.Join(defaultIsolatedCRIConfigDir, "crictl.yaml")
+		}
+	}
+	return legacyCRICtlConfig
+}
+
+func resolveCRICtlBinaryPath(cluster *v2.Cluster, lookPath func(string) (string, error)) (string, error) {
+	if cluster != nil {
+		if binDir := cluster.GetCRIBinDir(); binDir != "" {
+			candidate := filepath.Join(binDir, "crictl")
+			if !fileutil.IsExist(candidate) {
+				return "", fmt.Errorf("isolated crictl binary not found at %s", candidate)
+			}
+			return candidate, nil
+		}
+		if isIsolatedCRICluster(cluster) {
+			candidate := filepath.Join(defaultIsolatedCRIBinDir, "crictl")
+			if !fileutil.IsExist(candidate) {
+				return "", fmt.Errorf("isolated crictl binary not found at %s", candidate)
+			}
+			return candidate, nil
+		}
+	}
+	return lookPath("crictl")
+}
+
+func buildCRICtlCommand(crictlPath, criConfigPath string, isolated bool) string {
+	cmd := shellSingleQuote(crictlPath)
+	if criConfigPath != "" && (isolated || criConfigPath != legacyCRICtlConfig) {
+		cmd = fmt.Sprintf("%s --config %s", cmd, shellSingleQuote(criConfigPath))
+	}
+	return cmd
+}
+
 func (n *CRICtlChecker) Check(cluster *v2.Cluster, phase string) error {
 	if phase != PhasePost {
 		return nil
@@ -75,12 +133,13 @@ func (n *CRICtlChecker) Check(cluster *v2.Cluster, phase string) error {
 		}
 	}()
 
-	criShimConfig := "/etc/sealos-containerd/crictl.yaml"
-	if !fileutil.IsExist(criShimConfig) {
-		criShimConfig = "/etc/crictl.yaml"
-	}
+	isolated := isIsolatedCRICluster(cluster)
+	criShimConfig := resolveCRICtlConfigPath(cluster)
 	if cfg, err := fileutil.ReadAll(criShimConfig); err != nil {
-		status.Error = fmt.Errorf("read crictl config error: %w", err).Error()
+		status.Error = fmt.Errorf("read crictl config %s error: %w", criShimConfig, err).Error()
+		if isolated {
+			return nil
+		}
 	} else {
 		cfgMap, _ := yaml.UnmarshalToMap(cfg)
 		status.Config = map[string]string{}
@@ -88,19 +147,12 @@ func (n *CRICtlChecker) Check(cluster *v2.Cluster, phase string) error {
 		status.Config["CRISocket"], _, _ = unstructured.NestedString(cfgMap, "runtime-endpoint")
 	}
 	execer := executils.New()
-	crictlPath := "/opt/sealos-cri/bin/crictl"
-	if !fileutil.IsExist(crictlPath) {
-		var err error
-		crictlPath, err = execer.LookPath("crictl")
-		if err != nil {
-			status.Error = fmt.Errorf("error looking for path of crictl: %w", err).Error()
-			return nil
-		}
+	crictlPath, err := resolveCRICtlBinaryPath(cluster, execer.LookPath)
+	if err != nil {
+		status.Error = fmt.Errorf("error looking for path of crictl: %w", err).Error()
+		return nil
 	}
-	crictlCmd := crictlPath
-	if fileutil.IsExist(criShimConfig) && criShimConfig != "/etc/crictl.yaml" {
-		crictlCmd = fmt.Sprintf("%s --config %s", crictlPath, criShimConfig)
-	}
+	crictlCmd := buildCRICtlCommand(crictlPath, criShimConfig, isolated)
 
 	imageList, err := n.getCRICtlImageList(crictlCmd)
 	if err != nil {
@@ -152,7 +204,9 @@ func (n *CRICtlChecker) Check(cluster *v2.Cluster, phase string) error {
 		status.Error = fmt.Errorf("pull shim image error: %w", err).Error()
 	}
 	status.ImageShimPullStatus = shimStatus
-	status.Error = Nil
+	if status.Error == "" {
+		status.Error = Nil
+	}
 	return nil
 }
 
@@ -247,8 +301,9 @@ func (n *CRICtlChecker) getCRICtlContainerList(crictlPath string) ([]Container, 
 }
 
 func (n *CRICtlChecker) getRegistryStatus(crictlPath string, pauseImage string, registry string) (status string, err error) {
-	pullCmd := `%s  pull %s/%s`
-	regStatus, err := exec2.RunBashCmd(fmt.Sprintf(pullCmd, crictlPath, registry, pauseImage))
+	imageRef := fmt.Sprintf("%s/%s", registry, pauseImage)
+	pullCmd := fmt.Sprintf("%s pull %s", crictlPath, shellSingleQuote(imageRef))
+	regStatus, err := exec2.RunBashCmd(pullCmd)
 	regStatus = strings.ReplaceAll(regStatus, "\n", "")
 	if err != nil {
 		status = "unknown:" + regStatus

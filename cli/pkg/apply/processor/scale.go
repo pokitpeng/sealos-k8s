@@ -15,11 +15,14 @@
 // Modified Notice (sealos-k8s, 2026-12-31):
 // - Added mixed-arch scale-up support and multi-arch AppImage backfill/merge.
 // - Passed cluster networking/role context to ContainerdChecker in JoinCheck.
+// Modified Notice (sealos-k8s, 2027-01-01):
+// - Propagate ClusterFile.Process() errors in JoinCheck instead of swallowing them.
 
 package processor
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 
@@ -184,7 +187,9 @@ func (c *ScaleProcessor) JoinCheck(cluster *v2.Cluster) error {
 	scales = append(c.MastersToJoin, c.NodesToJoin...)
 	ips = append(ips, scales...)
 	if c.ClusterFile != nil && c.ClusterFile.GetRuntimeConfig() == nil {
-		_ = c.ClusterFile.Process()
+		if err := c.ClusterFile.Process(); err != nil && !errors.Is(err, clusterfile.ErrClusterFileNotExists) {
+			return NewCheckError(err)
+		}
 	}
 	opts := buildContainerdCheckerOptions(cluster, c.ClusterFile, nil, c.MastersToJoin)
 	return NewCheckError(

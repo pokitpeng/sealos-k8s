@@ -20,13 +20,50 @@ set -euo pipefail
 cd "$(dirname "$0")" >/dev/null 2>&1 || exit 1
 source common.sh
 
+normalize_abs_path() {
+  local p="$1"
+  p="${p#"${p%%[![:space:]]*}"}"
+  p="${p%"${p##*[![:space:]]}"}"
+  if [ -z "${p}" ]; then
+    return 1
+  fi
+  if command -v realpath >/dev/null 2>&1 && realpath -ms -- "${p}" >/dev/null 2>&1; then
+    realpath -ms -- "${p}"
+    return 0
+  fi
+  while [[ "${p}" == *"//"* ]]; do
+    p="${p//\/\//\/}"
+  done
+  while [[ "${p}" == *"/./"* ]]; do
+    p="${p//\/.\//\/}"
+  done
+  if [[ "${p}" == */. ]]; then
+    p="${p%/.}"
+    [ -z "${p}" ] && p="/"
+  fi
+  while [ "${#p}" -gt 1 ] && [[ "${p}" == */ ]]; do
+    p="${p%/}"
+  done
+  printf '%s\n' "${p}"
+}
+
 registry_domain=${1:-${registryDomain:-sealos.hub}}
 registry_port=${2:-${registryPort:-5000}}
-readonly CRI_BIN_DIR=${SEALOS_SYS_CRI_BIN_DIR:-/opt/sealos-cri/bin}
-readonly CRI_CONFIG=${SEALOS_SYS_CRI_CONFIG:-/etc/sealos-containerd/config.toml}
-readonly CRI_CONFIG_DIR=$(dirname "${CRI_CONFIG}")
-readonly CRI_SOCK_RAW=${SEALOS_SYS_CRI_ENDPOINT:-/run/sealos-containerd/containerd.sock}
-readonly CRI_SOCK=${CRI_SOCK_RAW#unix://}
+CRI_BIN_DIR="$(normalize_abs_path "${SEALOS_SYS_CRI_BIN_DIR:-/opt/sealos-cri/bin}")"
+CRI_CONFIG="$(normalize_abs_path "${SEALOS_SYS_CRI_CONFIG:-/etc/sealos-containerd/config.toml}")"
+CRI_CONFIG_DIR="$(dirname "${CRI_CONFIG}")"
+CRI_SOCK_RAW="${SEALOS_SYS_CRI_ENDPOINT:-/run/sealos-containerd/containerd.sock}"
+CRI_SOCK_RAW="${CRI_SOCK_RAW#"${CRI_SOCK_RAW%%[![:space:]]*}"}"
+CRI_SOCK_RAW="${CRI_SOCK_RAW%"${CRI_SOCK_RAW##*[![:space:]]}"}"
+CRI_SOCK_RAW="${CRI_SOCK_RAW#unix://}"
+if [ -z "${CRI_SOCK_RAW}" ]; then
+  CRI_SOCK_RAW="/run/sealos-containerd/containerd.sock"
+fi
+CRI_SOCK="$(normalize_abs_path "${CRI_SOCK_RAW}")"
+CRI_STATE_DIR="$(dirname "${CRI_SOCK}")"
+CRI_DEBUG_SOCK="${CRI_STATE_DIR%/}/containerd-debug.sock"
+CRI_CERTS_DIR="${CRI_CONFIG_DIR%/}/certs.d"
+readonly CRI_BIN_DIR CRI_CONFIG CRI_CONFIG_DIR CRI_SOCK_RAW CRI_SOCK CRI_STATE_DIR CRI_DEBUG_SOCK CRI_CERTS_DIR
 readonly CRI_SERVICE="sealos-containerd.service"
 
 if [ ! -f /sys/fs/cgroup/cgroup.controllers ]; then
@@ -41,17 +78,21 @@ if [ -f ../cri/libseccomp.tar.gz ]; then
   ldconfig
 fi
 
-mkdir -p "${CRI_CONFIG_DIR}/certs.d" "${CRI_BIN_DIR}" /etc/systemd/system
+mkdir -p "${CRI_CERTS_DIR}" "${CRI_BIN_DIR}" "${CRI_STATE_DIR}" /etc/systemd/system
 cp ../etc/containerd.service "/etc/systemd/system/${CRI_SERVICE}"
 
 tmp_extract_dir=""
 tmp_hosts=""
+tmp_cfg=""
 cleanup() {
   if [ -n "${tmp_extract_dir}" ] && [ -d "${tmp_extract_dir}" ]; then
     rm -rf "${tmp_extract_dir}"
   fi
   if [ -n "${tmp_hosts}" ] && [ -f "${tmp_hosts}" ]; then
     rm -f "${tmp_hosts}"
+  fi
+  if [ -n "${tmp_cfg}" ] && [ -f "${tmp_cfg}" ]; then
+    rm -f "${tmp_cfg}"
   fi
 }
 trap cleanup EXIT
@@ -89,10 +130,65 @@ elif [ -f ../bin/crictl ]; then
   install -m 0755 ../bin/crictl "${CRI_BIN_DIR}/crictl"
 fi
 
+align_containerd_config() {
+  local cfg="$1"
+  tmp_cfg="$(mktemp "${CRI_CONFIG_DIR}/config.toml.XXXXXX")"
+  STATE_DIR="${CRI_STATE_DIR}" \
+  GRPC_SOCK="${CRI_SOCK}" \
+  DEBUG_SOCK="${CRI_DEBUG_SOCK}" \
+  CERTS_DIR="${CRI_CERTS_DIR}" \
+  awk '
+  BEGIN {
+    section = ""
+    sq = sprintf("%c", 39)
+    reg_sq = "plugins." sq "io.containerd.cri.v1.images" sq ".registry"
+    reg_dq = "plugins.\"io.containerd.cri.v1.images\".registry"
+  }
+  {
+    if ($0 ~ /^[[:space:]]*\[[^]]+\][[:space:]]*(#.*)?$/) {
+      s = $0
+      sub(/^[[:space:]]*\[/, "", s)
+      sub(/\][[:space:]]*(#.*)?$/, "", s)
+      section = s
+      print
+      next
+    }
+    if (section == "" && $0 ~ /^[[:space:]]*state[[:space:]]*=/) {
+      match($0, /^[[:space:]]*/)
+      indent = substr($0, RSTART, RLENGTH)
+      print indent "state = \"" ENVIRON["STATE_DIR"] "\""
+      next
+    }
+    if (section == "grpc" && $0 ~ /^[[:space:]]*address[[:space:]]*=/) {
+      match($0, /^[[:space:]]*/)
+      indent = substr($0, RSTART, RLENGTH)
+      print indent "address = \"" ENVIRON["GRPC_SOCK"] "\""
+      next
+    }
+    if (section == "debug" && $0 ~ /^[[:space:]]*address[[:space:]]*=/) {
+      match($0, /^[[:space:]]*/)
+      indent = substr($0, RSTART, RLENGTH)
+      print indent "address = \"" ENVIRON["DEBUG_SOCK"] "\""
+      next
+    }
+    if ((section == reg_sq || section == reg_dq) && $0 ~ /^[[:space:]]*config_path[[:space:]]*=/) {
+      match($0, /^[[:space:]]*/)
+      indent = substr($0, RSTART, RLENGTH)
+      print indent "config_path = " sq ENVIRON["CERTS_DIR"] sq
+      next
+    }
+    print
+  }
+  ' "${cfg}" >"${tmp_cfg}"
+  mv -f "${tmp_cfg}" "${cfg}"
+  tmp_cfg=""
+}
+
 cp ../etc/config.toml "${CRI_CONFIG}"
+align_containerd_config "${CRI_CONFIG}"
 
 # Configure certs.d hosts.toml for private offline registry (with optional Basic Auth)
-certs_dir="${CRI_CONFIG_DIR}/certs.d/${registry_domain}:${registry_port}"
+certs_dir="${CRI_CERTS_DIR}/${registry_domain}:${registry_port}"
 hosts_file="${certs_dir}/hosts.toml"
 mkdir -p "${certs_dir}"
 

@@ -11,10 +11,15 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// Modified Notice (sealos-k8s, 2027-01-01):
+// - Added TestClusterFileProcessReplaysErrorAcrossCalls verifying sync.Once error replay.
 
 package clusterfile
 
 import (
+	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 
@@ -274,5 +279,25 @@ func Test_NewClusterFileWithSingleSchedule(t *testing.T) {
 				t.Error("kubeadmConfig not equal")
 			}
 		})
+	}
+}
+
+func TestClusterFileProcessReplaysErrorAcrossCalls(t *testing.T) {
+	badPath := filepath.Join(t.TempDir(), "broken-clusterfile.yaml")
+	if err := os.WriteFile(badPath, []byte("apiVersion: apps.sealos.io/v1beta1\nkind: Cluster\nmetadata:\n  name: {{ .Values.broken\n"), 0o600); err != nil {
+		t.Fatalf("write broken clusterfile: %v", err)
+	}
+
+	cf := NewClusterFile(badPath)
+	firstErr := cf.Process()
+	if firstErr == nil {
+		t.Fatal("expected first Process() call to fail on broken template")
+	}
+	secondErr := cf.Process()
+	if secondErr == nil {
+		t.Fatal("expected second Process() call to replay first error, got nil")
+	}
+	if firstErr.Error() != secondErr.Error() {
+		t.Fatalf("replayed error = %q, want %q", secondErr.Error(), firstErr.Error())
 	}
 }

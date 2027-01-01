@@ -257,6 +257,26 @@ func TestContainerdCGroupDriverCustomConfigAndFailClosed(t *testing.T) {
 			t.Fatalf("error = %v, want missing config path %q mentioned", err, missingCfg)
 		}
 	})
+
+	t.Run("isolated socket with empty --config fails closed when isolated config.toml missing", func(t *testing.T) {
+		origCfgPath := sealosContainerdConfigPath
+		t.Cleanup(func() { sealosContainerdConfigPath = origCfgPath })
+
+		missingIsolatedCfg := filepath.Join(t.TempDir(), "sealos-containerd", "config.toml")
+		sealosContainerdConfigPath = missingIsolatedCfg
+
+		rt, err := NewContainerRuntime(newFakeRunningExec("/usr/bin/crictl"), CRISocketSealosContainerd, "")
+		if err != nil {
+			t.Fatalf("NewContainerRuntime() error = %v", err)
+		}
+		_, err = rt.CGroupDriver()
+		if err == nil {
+			t.Fatal("expected CGroupDriver() to fail closed when isolated socket is used with empty --config and missing isolated config.toml")
+		}
+		if !strings.Contains(err.Error(), missingIsolatedCfg) {
+			t.Fatalf("error = %v, want missing isolated config path %q mentioned", err, missingIsolatedCfg)
+		}
+	})
 }
 
 func TestDetectCRISocketIsolatedPriorityAndPreferred(t *testing.T) {

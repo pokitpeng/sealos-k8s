@@ -17,6 +17,9 @@
 //   and SEALOS_SYS_CRI_CONFIG from cluster rootfs env and explicitly pass
 //   --socket-path and --config to sealctl cri commands.
 // - Added isolated crictl/PATH helper methods for kubeadm and crictl invocations.
+// Modified Notice (sealos-k8s, 2027-01-01):
+// - Shell-quote isolated crictl binary path and CRI/image endpoints in
+//   crictlCommandPrefix.
 
 package kubernetes
 
@@ -487,15 +490,15 @@ func (k *KubeadmRuntime) crictlCommandPrefix(includeImageEndpoint bool) string {
 	}
 	crictlBin := "crictl"
 	if binDir != "" {
-		crictlBin = path.Join(binDir, "crictl")
+		crictlBin = shellArgument(path.Join(binDir, "crictl"))
 	}
 	parts := []string{crictlBin}
 	if criEndpoint != "" {
-		parts = append(parts, "--runtime-endpoint", "unix://"+criEndpoint)
+		parts = append(parts, "--runtime-endpoint", shellArgument("unix://"+criEndpoint))
 	}
 	if includeImageEndpoint {
 		if imgEndpoint := strings.TrimPrefix(strings.TrimSpace(k.cluster.GetImageEndpoint()), "unix://"); imgEndpoint != "" {
-			parts = append(parts, "--image-endpoint", "unix://"+imgEndpoint)
+			parts = append(parts, "--image-endpoint", shellArgument("unix://"+imgEndpoint))
 		}
 	}
 	return strings.Join(parts, " ")

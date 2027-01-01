@@ -11,6 +11,14 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// Modified Notice (sealos-k8s, 2026-12-30):
+// - Strip prefer-closest-numa-nodes on Kubernetes < v1.28.0 during kubelet config
+//   sanitization.
+// Modified Notice (sealos-k8s, 2027-01-01):
+// - Wrap remote kubeadm upgrade apply, kubeadm upgrade node, and kubeadm init
+//   phase cert/kubeconfig migration commands with withCRIBinPath so isolated
+//   crictl is consistently discoverable during upgrades.
 
 package kubernetes
 
@@ -189,7 +197,7 @@ func (k *KubeadmRuntime) migrateRemoteCert(migration remoteCertMigration, config
 		if err := k.sshCmdAsyncSeq(
 			master0,
 			fmt.Sprintf(installKubeadmCmd, kubeBinaryPath),
-			buildRegenerateRemoteCertCmd(migration.phaseName, configPath, migration.files),
+			k.withCRIBinPath(buildRegenerateRemoteCertCmd(migration.phaseName, configPath, migration.files)),
 		); err != nil {
 			return fmt.Errorf("regenerate %s on master0: %w", migration.name, err)
 		}
@@ -456,7 +464,7 @@ func (k *KubeadmRuntime) syncRemoteAdminKubeConfigIdentity(version string) error
 			if err := k.sshCmdAsyncSeq(
 				master,
 				fmt.Sprintf(installKubeadmCmd, kubeBinaryPath),
-				buildRegenerateRemoteAdminKubeConfigCmd(configPath),
+				k.withCRIBinPath(buildRegenerateRemoteAdminKubeConfigCmd(configPath)),
 			); err != nil {
 				return fmt.Errorf("regenerate admin.conf on %s: %w", master, err)
 			}
@@ -583,7 +591,7 @@ func (k *KubeadmRuntime) upgradeMaster0(conversion *types.ConvertedKubeadmConfig
 		// cluster ConfigMap by autoUpdateConfig. Passing InitConfiguration and
 		// ClusterConfiguration through --config is rejected by newer kubeadm,
 		// which expects an UpgradeConfiguration for that flag.
-		upgradeApplyCmd,
+		k.withCRIBinPath(upgradeApplyCmd),
 		//kubectl cordon <node-to-cordon>
 		fmt.Sprintf(cordonNodeCmd, master0Name),
 		//install kubelet:{version},kubectl{version} at master0
@@ -648,7 +656,7 @@ func (k *KubeadmRuntime) upgradeOtherNodes(conversion *types.ConvertedKubeadmCon
 
 		logger.Info("upgrade node %s", nodename)
 		// upgrade other control-plane and nodes
-		err = k.tryUpgradeNode(ip, upgradeNodeCmd)
+		err = k.tryUpgradeNode(ip, k.withCRIBinPath(upgradeNodeCmd))
 		if err != nil {
 			return err
 		}

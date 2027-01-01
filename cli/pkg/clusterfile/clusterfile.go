@@ -11,6 +11,10 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// Modified Notice (sealos-k8s, 2027-01-01):
+// - Added processErr field on ClusterFile to persist and replay Process() errors
+//   across repeated sync.Once invocations.
 
 package clusterfile
 
@@ -36,7 +40,8 @@ type ClusterFile struct {
 	configs       []v2.Config
 	runtimeConfig runtime.Config
 
-	once sync.Once
+	once       sync.Once
+	processErr error
 }
 
 type Interface interface {

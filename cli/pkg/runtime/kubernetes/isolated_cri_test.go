@@ -176,10 +176,10 @@ func TestIsolatedCrictlAndKubeadmCommands(t *testing.T) {
 		pathResolver:  constants.NewPathResolver(cluster.Name),
 	}
 
-	if got := rt.crictlCommandPrefix(true); got != "/opt/sealos-cri/bin/crictl --runtime-endpoint unix:///run/sealos-containerd/containerd.sock --image-endpoint unix:///var/run/image-cri-shim.sock" {
+	if got := rt.crictlCommandPrefix(true); got != "'/opt/sealos-cri/bin/crictl' --runtime-endpoint 'unix:///run/sealos-containerd/containerd.sock' --image-endpoint 'unix:///var/run/image-cri-shim.sock'" {
 		t.Fatalf("crictlCommandPrefix(true) = %q", got)
 	}
-	if got := rt.crictlCommandPrefix(false); got != "/opt/sealos-cri/bin/crictl --runtime-endpoint unix:///run/sealos-containerd/containerd.sock" {
+	if got := rt.crictlCommandPrefix(false); got != "'/opt/sealos-cri/bin/crictl' --runtime-endpoint 'unix:///run/sealos-containerd/containerd.sock'" {
 		t.Fatalf("crictlCommandPrefix(false) = %q", got)
 	}
 
@@ -194,5 +194,113 @@ func TestIsolatedCrictlAndKubeadmCommands(t *testing.T) {
 	}
 	if !strings.Contains(resetCmd, "--cri-socket 'unix:///run/sealos-containerd/containerd.sock'") {
 		t.Fatalf("buildResetNodeCommand() = %q, want isolated --cri-socket flag", resetCmd)
+	}
+}
+
+func TestBuildResetNodeCommandEmptyAndSpecialPaths(t *testing.T) {
+	t.Run("empty CRIEndpoint and CRIBinDir omits --cri-socket and PATH prefix", func(t *testing.T) {
+		cluster := &v2.Cluster{
+			Spec: v2.ClusterSpec{
+				Hosts: []v2.Host{{Roles: []string{v2.MASTER}, IPS: []string{"192.168.1.10:22"}}},
+			},
+		}
+		cluster.Name = "default"
+		rt := &KubeadmRuntime{
+			cluster:       cluster,
+			kubeadmConfig: types.NewKubeadmConfig(),
+			pathResolver:  constants.NewPathResolver(cluster.Name),
+		}
+
+		resetCmd := rt.buildResetNodeCommand()
+		if strings.Contains(resetCmd, "--cri-socket") {
+			t.Fatalf("buildResetNodeCommand() = %q, must not include --cri-socket when CRIEndpoint is empty", resetCmd)
+		}
+		if strings.Contains(resetCmd, "PATH=") {
+			t.Fatalf("buildResetNodeCommand() = %q, must not include PATH= when CRIBinDir is empty", resetCmd)
+		}
+		if !strings.Contains(resetCmd, "if which kubeadm;then kubeadm reset -f") {
+			t.Fatalf("buildResetNodeCommand() = %q, want plain kubeadm reset", resetCmd)
+		}
+	})
+
+	t.Run("paths with spaces and single quotes are shell-escaped", func(t *testing.T) {
+		cluster := &v2.Cluster{
+			Spec: v2.ClusterSpec{
+				Hosts: []v2.Host{{Roles: []string{v2.MASTER}, IPS: []string{"192.168.1.10:22"}}},
+			},
+			Status: v2.ClusterStatus{
+				Mounts: []v2.MountImage{
+					{
+						Type: v2.RootfsImage,
+						Env: map[string]string{
+							v2.ImageCRIEndpointSysKey:   "/run/sealos cri's/containerd.sock",
+							v2.ImageCRIBinDirSysKey:     "/opt/sealos cri's/bin",
+							v2.ImageImageEndpointSysKey: "/var/run/shim dir/image-cri-shim.sock",
+						},
+					},
+				},
+			},
+		}
+		cluster.Name = "default"
+		rt := &KubeadmRuntime{
+			cluster:       cluster,
+			kubeadmConfig: types.NewKubeadmConfig(),
+			pathResolver:  constants.NewPathResolver(cluster.Name),
+		}
+
+		wantBin := shellArgument("/opt/sealos cri's/bin/crictl")
+		wantCRI := shellArgument("unix:///run/sealos cri's/containerd.sock")
+		wantImg := shellArgument("unix:///var/run/shim dir/image-cri-shim.sock")
+
+		gotPrefix := rt.crictlCommandPrefix(true)
+		wantPrefix := wantBin + " --runtime-endpoint " + wantCRI + " --image-endpoint " + wantImg
+		if gotPrefix != wantPrefix {
+			t.Fatalf("crictlCommandPrefix(true) = %q, want %q", gotPrefix, wantPrefix)
+		}
+
+		resetCmd := rt.buildResetNodeCommand()
+		wantPathPrefix := "PATH=" + shellArgument("/opt/sealos cri's/bin") + ":$PATH kubeadm reset -f"
+		if !strings.Contains(resetCmd, wantPathPrefix) {
+			t.Fatalf("buildResetNodeCommand() = %q, want escaped PATH prefix %q", resetCmd, wantPathPrefix)
+		}
+		if !strings.Contains(resetCmd, "--cri-socket "+wantCRI) {
+			t.Fatalf("buildResetNodeCommand() = %q, want escaped --cri-socket %q", resetCmd, wantCRI)
+		}
+	})
+}
+
+func TestUpgradeCommandsUseWithCRIBinPath(t *testing.T) {
+	cluster := newIsolatedCluster()
+	cluster.Name = "default"
+	rt := &KubeadmRuntime{
+		cluster:       cluster,
+		kubeadmConfig: types.NewKubeadmConfig(),
+		pathResolver:  constants.NewPathResolver(cluster.Name),
+	}
+
+	applyCmd, err := getUpgradeApplyCmd("v1.36.8")
+	if err != nil {
+		t.Fatalf("getUpgradeApplyCmd() error = %v", err)
+	}
+	if got := rt.withCRIBinPath(applyCmd); !strings.HasPrefix(got, "PATH='/opt/sealos-cri/bin':$PATH kubeadm upgrade apply ") {
+		t.Fatalf("withCRIBinPath(applyCmd) = %q", got)
+	}
+
+	nodeCmd, err := getUpgradeNodeCmd("v1.36.8")
+	if err != nil {
+		t.Fatalf("getUpgradeNodeCmd() error = %v", err)
+	}
+	if got := rt.withCRIBinPath(nodeCmd); !strings.HasPrefix(got, "PATH='/opt/sealos-cri/bin':$PATH kubeadm upgrade node ") {
+		t.Fatalf("withCRIBinPath(nodeCmd) = %q", got)
+	}
+
+	certCmd := buildRegenerateRemoteCertCmd(apiserverKubeletClientCertName, "/tmp/kubeadm-migration.yaml", []string{"apiserver-kubelet-client.crt"})
+	if got := rt.withCRIBinPath(certCmd); !strings.HasPrefix(got, "PATH='/opt/sealos-cri/bin':$PATH bash -c '") {
+		t.Fatalf("withCRIBinPath(certCmd) = %q", got)
+	}
+
+	adminCmd := buildRegenerateRemoteAdminKubeConfigCmd("/tmp/kubeadm-migration.yaml")
+	if got := rt.withCRIBinPath(adminCmd); !strings.HasPrefix(got, "PATH='/opt/sealos-cri/bin':$PATH bash -c '") {
+		t.Fatalf("withCRIBinPath(adminCmd) = %q", got)
 	}
 }

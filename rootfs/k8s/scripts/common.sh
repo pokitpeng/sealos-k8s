@@ -167,9 +167,12 @@ check_single_port_inuse() {
   local custom_msg="${2:-}"
   local portOut=""
   if command_exists ss; then
-    portOut="$(ss -Htanl "sport = :${port}" 2>/dev/null || true)"
+    portOut="$(ss -Htnl "sport = :${port}" 2>/dev/null || true)"
   elif command_exists lsof; then
     portOut="$(lsof -nP -iTCP:"${port}" -sTCP:LISTEN 2>/dev/null || true)"
+  else
+    warn "Neither 'ss' nor 'lsof' is available on this host; skipping TCP listening port ${port} occupancy check."
+    return 0
   fi
   if [ -n "${portOut}" ]; then
     if [ -n "${custom_msg}" ]; then
@@ -184,7 +187,11 @@ check_port_inuse() {
   if ! command_exists ss && ! command_exists lsof && [ -f ../opt/lsof ]; then
     cp -au ../opt/lsof "${bin_dir}"
   fi
-  local ports=(10248 10249 10250 10251 10252 10253 10254 10255 10256 10257 10258 10259 5050 5051 5052 5053 5054 "$@")
+  if ! command_exists ss && ! command_exists lsof; then
+    warn "Neither 'ss' nor 'lsof' is available on this host; skipping Kubernetes TCP listening port occupancy check."
+    return 0
+  fi
+  local ports=(10248 10250 10256 "$@")
   logger "Check Kubernetes ports (${ports[*]}) inuse. Please wait..."
   for port in "${ports[@]}"; do
     check_single_port_inuse "${port}"

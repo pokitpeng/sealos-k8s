@@ -66,8 +66,8 @@ kctr tasks ls
 | --- | --- | --- |
 | **Control Plane（Master）** | `TCP 6443` | Kubernetes API Server |
 | **Control Plane（Master）** | `TCP 2379-2380` | etcd 服务端与节点间通信 |
-| **Control Plane（Master）** | `TCP 10250-10259` | `kubelet`、`kube-scheduler`、`kube-controller-manager`、`kube-proxy` |
-| **Worker 节点** | `TCP 10250`, `TCP 10256` | `kubelet` API 与 `kube-proxy` 健康检查 |
+| **Control Plane（Master）** | `TCP 10250-10259`（核心校验 `10248`/`10250`/`10251`/`10252`/`10256`/`10257`/`10259`） | `kubelet`、`kube-scheduler`、`kube-controller-manager`、`kube-proxy` |
+| **Worker 节点** | `TCP 10248`, `TCP 10250`, `TCP 10256` | `kubelet` 健康检查/API 与 `kube-proxy` 健康检查 |
 | **Worker 节点** | `TCP/UDP 30000-32767` | NodePort Services |
 | **所有节点（CNI 按选型）** | Calico: `TCP 179` / `UDP 4789` / `IP-in-IP (proto 4)`<br>Flannel: `UDP 8472`<br>Cilium: `TCP 4240` / `UDP 8472` | 集群 Pod 跨节点网络通信 |
 | **Registry / Master0 节点** | `TCP 5000`（或自定义 `registryPort`） | 离线内建 OCI Registry（`sealos.hub`） |
@@ -119,7 +119,8 @@ evictionHard:
 
 1. **复用宿主机驱动**：设置 `driver.enabled=false`，防止 `gpu-operator` 覆盖或重启宿主机驱动，影响宿主机 Docker 中正在运行的 GPU 容器。
 2. **仅配置隔离的 `sealos-containerd`**：通过 `toolkit.env` 显式指向 `sealos-containerd` 的配置文件与 socket，确保 `nvidia-container-toolkit` 只修改 `/etc/sealos-containerd/config.toml` 并仅通知 `/run/sealos-containerd/containerd.sock` 重载（绝不触碰宿主机 `/etc/containerd/config.toml` 或 `/etc/docker/daemon.json`）。
-3. **显式绑定 `RuntimeClass`**：设置 `CONTAINERD_RUNTIME_CLASS=nvidia`（可按需保持 `CONTAINERD_SET_AS_DEFAULT=false` 或 `true`；若只希望需要 GPU 的 Pod 使用 `nvidia` 运行时，推荐 `CONTAINERD_SET_AS_DEFAULT=false` 并在 Pod 中指定 `runtimeClassName: nvidia`）。
+3. **版本兼容要求（containerd 2.x `version = 3` 配置格式）**：`sealos-k8s` 内置 `containerd 2.x` 并采用 `version = 3` TOML 配置结构（`[plugins.'io.containerd.cri.v1.runtime']`），因此**必须搭配支持 containerd v3 配置格式的较新版本 `gpu-operator` / `nvidia-container-toolkit`**（例如 `nvidia-container-toolkit >= v1.17.x`、`gpu-operator >= v24.9.x`）；过旧版本仅识别 containerd 1.x `version = 2`（`io.containerd.grpc.v1.cri`），可能导致运行时注入失败或破坏 `config.toml`。
+4. **显式绑定 `RuntimeClass`**：设置 `CONTAINERD_RUNTIME_CLASS=nvidia`（可按需保持 `CONTAINERD_SET_AS_DEFAULT=false` 或 `true`；若只希望需要 GPU 的 Pod 使用 `nvidia` 运行时，推荐 `CONTAINERD_SET_AS_DEFAULT=false` 并在 Pod 中指定 `runtimeClassName: nvidia`）。
 
 ### 4.2 标准 Helm 部署示例
 

@@ -19,6 +19,12 @@
 //   system containerd), (2) role-aware Kubernetes & registry port occupancy
 //   checks, and (3) host route / Docker bridge CIDR overlap checks against
 //   cluster PodSubnet and ServiceSubnet.
+// Modified Notice (sealos-k8s, 2027-01-01):
+// - Honor cluster.Spec.Env override for SEALOS_SYS_CRI_ENDPOINT prior to mounted
+//   rootfs fallback in resolveContainerdCheckerOptions.
+// - Converged worker port checks to 10248/10250/10256 (moving 10251/10252/10257/10259
+//   to control-plane checks), switched ss probe to `ss -Htnl`, and added WARN log
+//   when both ss and lsof are absent.
 
 package checker
 
@@ -183,8 +189,20 @@ func resolveContainerdCheckerOptions(cluster *v2.Cluster, opts ContainerdChecker
 	if strings.TrimSpace(resolved.ServiceSubnet) == "" {
 		resolved.ServiceSubnet = DefaultServiceSubnet
 	}
+
+	var specEnv map[string]string
+	if cluster != nil && len(cluster.Spec.Env) > 0 {
+		specEnv = maps.FromSlice(cluster.Spec.Env)
+	}
+
+	// Note: during CreateProcessor.Check, cluster.Status.Mounts is not populated yet,
+	// so explicit options and cluster.Spec.Env take precedence before rootfs OCI ENV.
 	if strings.TrimSpace(resolved.CRIEndpoint) == "" && cluster != nil {
-		resolved.CRIEndpoint = cluster.GetCRIEndpoint()
+		if ep := strings.TrimSpace(specEnv[v2.ImageCRIEndpointSysKey]); ep != "" {
+			resolved.CRIEndpoint = ep
+		} else {
+			resolved.CRIEndpoint = cluster.GetCRIEndpoint()
+		}
 	}
 	if strings.TrimSpace(resolved.CRIEndpoint) == "" {
 		resolved.CRIEndpoint = DefaultIsolatedCRISocket
@@ -192,7 +210,6 @@ func resolveContainerdCheckerOptions(cluster *v2.Cluster, opts ContainerdChecker
 	resolved.CRIEndpoint = strings.TrimPrefix(strings.TrimSpace(resolved.CRIEndpoint), "unix://")
 
 	if strings.TrimSpace(resolved.RegistryPort) == "" && cluster != nil {
-		specEnv := maps.FromSlice(cluster.Spec.Env)
 		if p := strings.TrimSpace(specEnv["registryPort"]); p != "" {
 			resolved.RegistryPort = p
 		} else if root := cluster.GetRootfsImage(); root != nil {
@@ -286,7 +303,10 @@ func checkHostResidue(s exec.Interface, ip, criSocket string) error {
 	return nil
 }
 
-const listenPortsCheckCmd = `if command -v ss >/dev/null 2>&1; then ss -Htanl 2>/dev/null; elif command -v lsof >/dev/null 2>&1; then lsof -nP -iTCP -sTCP:LISTEN 2>/dev/null; fi; true`
+const (
+	listenPortsToolMissingMarker = "SEALOS_PORT_CHECK_TOOL_MISSING"
+	listenPortsCheckCmd          = `if command -v ss >/dev/null 2>&1; then ss -Htnl 2>/dev/null; elif command -v lsof >/dev/null 2>&1; then lsof -nP -iTCP -sTCP:LISTEN 2>/dev/null; else echo "SEALOS_PORT_CHECK_TOOL_MISSING"; fi; true`
+)
 
 func parsePortOption(raw string) (int, error) {
 	raw = strings.TrimSpace(raw)
@@ -320,7 +340,7 @@ func parseListeningTCPPorts(output string) map[int]string {
 		if len(fields) == 0 {
 			continue
 		}
-		// ss -Htanl format: LISTEN 0 4096 0.0.0.0:6443 0.0.0.0:*
+		// ss -Htnl format: LISTEN 0 4096 0.0.0.0:6443 0.0.0.0:*
 		if strings.EqualFold(fields[0], "LISTEN") && len(fields) >= 4 {
 			if p, ok := extractPortFromAddr(fields[3]); ok {
 				ports[p] = fields[3]
@@ -344,18 +364,18 @@ func checkHostPorts(s exec.Interface, ip string, isMaster, isRegistry bool, regi
 	if err != nil {
 		return fmt.Errorf("failed to check listening ports on %s: %w", ip, err)
 	}
-	occupied := parseListeningTCPPorts(string(out))
+	outStr := string(out)
+	if strings.Contains(outStr, listenPortsToolMissingMarker) {
+		logger.Warn("neither 'ss' nor 'lsof' is installed on %s; skipping TCP listening port occupancy check", ip)
+		return nil
+	}
+	occupied := parseListeningTCPPorts(outStr)
 
-	requiredPorts := make([]int, 0, 24)
+	requiredPorts := make([]int, 0, 10)
 	if isMaster {
-		requiredPorts = append(requiredPorts, 6443, 2379, 2380)
+		requiredPorts = append(requiredPorts, 6443, 2379, 2380, 10251, 10252, 10257, 10259)
 	}
-	for p := 10248; p <= 10259; p++ {
-		requiredPorts = append(requiredPorts, p)
-	}
-	for p := 5050; p <= 5054; p++ {
-		requiredPorts = append(requiredPorts, p)
-	}
+	requiredPorts = append(requiredPorts, 10248, 10250, 10256)
 
 	var conflicts []string
 	for _, p := range requiredPorts {

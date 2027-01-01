@@ -16,12 +16,16 @@
 // - Added mixed-arch node detection and multi-arch AppImage/rootfs handling.
 // - Passed cluster networking/registry context to ContainerdChecker for
 //   isolated runtime preflight conflict and CIDR overlap checks.
+// Modified Notice (sealos-k8s, 2027-01-01):
+// - Enforced extraEnvs > cluster.Spec.Env > mounted rootfs precedence for
+//   SEALOS_SYS_CRI_ENDPOINT and registryPort in buildContainerdCheckerOptions.
 
 package processor
 
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"golang.org/x/sync/errgroup"
 
@@ -91,6 +95,18 @@ func (c *CreateProcessor) GetPipeLine() ([]func(cluster *v2.Cluster) error, erro
 	return todoList, nil
 }
 
+// buildContainerdCheckerOptions gathers preflight options using the highest-priority
+// override sources available prior to PreProcess:
+//   1. CLI --env overrides (extraEnvs)
+//   2. Cluster.Spec.Env
+//   3. Mounted rootfs image env (cluster.GetCRIEndpoint() / rootfs.Env["registryPort"])
+//
+// Boundary note: CreateProcessor.Check runs before CreateProcessor.PreProcess mounts
+// rootfs images, so cluster.Status.Mounts is typically empty during initial cluster
+// creation. Any non-default SEALOS_SYS_CRI_ENDPOINT or registryPort defined solely
+// inside a rootfs image's OCI ENV (without --env or Cluster.Spec.Env) becomes
+// visible only after PreProcess mounts the image; those post-mount values are also
+// enforced on-node by rootfs/containerd/scripts/check.sh during Bootstrap.
 func buildContainerdCheckerOptions(
 	cluster *v2.Cluster,
 	cf clusterfile.Interface,
@@ -100,13 +116,32 @@ func buildContainerdCheckerOptions(
 	opts := checker.ContainerdCheckerOptions{
 		MasterIPs:   uniqueHostList(cluster.GetMasterIPAndPortList(), extraMasters),
 		RegistryIPs: cluster.GetRegistryIPAndPortList(),
-		CRIEndpoint: cluster.GetCRIEndpoint(),
 	}
-	if extraEnvs != nil {
-		if port := extraEnvs["registryPort"]; port != "" {
-			opts.RegistryPort = port
+	var specEnv map[string]string
+	if cluster != nil && len(cluster.Spec.Env) > 0 {
+		specEnv = maps.FromSlice(cluster.Spec.Env)
+	}
+
+	if ep := strings.TrimSpace(extraEnvs[v2.ImageCRIEndpointSysKey]); ep != "" {
+		opts.CRIEndpoint = strings.TrimPrefix(ep, "unix://")
+	} else if ep := strings.TrimSpace(specEnv[v2.ImageCRIEndpointSysKey]); ep != "" {
+		opts.CRIEndpoint = strings.TrimPrefix(ep, "unix://")
+	} else if cluster != nil {
+		opts.CRIEndpoint = cluster.GetCRIEndpoint()
+	}
+
+	if port := strings.TrimSpace(extraEnvs["registryPort"]); port != "" {
+		opts.RegistryPort = port
+	} else if port := strings.TrimSpace(specEnv["registryPort"]); port != "" {
+		opts.RegistryPort = port
+	} else if cluster != nil {
+		if root := cluster.GetRootfsImage(); root != nil {
+			if port := strings.TrimSpace(root.Env["registryPort"]); port != "" {
+				opts.RegistryPort = port
+			}
 		}
 	}
+
 	if cf != nil {
 		if rtCfg, ok := cf.GetRuntimeConfig().(*kubetypes.KubeadmConfig); ok && rtCfg != nil {
 			opts.PodSubnet = rtCfg.ClusterConfiguration.Networking.PodSubnet

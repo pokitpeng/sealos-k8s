@@ -43,7 +43,7 @@ fi
 # 2. Check key Kubernetes & registry ports (role-aware when invoked by sealos bootstrap)
 extra_ports=()
 if [ "${SEALOS_SYS_IS_MASTER:-true}" = "true" ]; then
-  extra_ports+=(6443 2379 2380)
+  extra_ports+=(6443 2379 2380 10251 10252 10257 10259)
 fi
 check_port_inuse "${extra_ports[@]}"
 

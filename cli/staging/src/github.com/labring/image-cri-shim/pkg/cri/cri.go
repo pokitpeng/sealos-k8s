@@ -68,7 +68,10 @@ type ContainerdRuntime struct {
 	crictlBin      string
 }
 
-var sealosCrictlPath = DefaultSealosCrictlPath
+var (
+	sealosCrictlPath           = DefaultSealosCrictlPath
+	sealosContainerdConfigPath = DefaultSealosContainerdConfig
+)
 
 func isExecutableFile(p string) bool {
 	info, err := os.Stat(p)
@@ -258,10 +261,10 @@ func (runtime *ContainerdRuntime) resolveConfigFile() error {
 	}
 	rawSocket := strings.TrimPrefix(strings.TrimSpace(runtime.criSocket), "unix://")
 	if rawSocket == CRISocketSealosContainerd {
-		if !file.IsExist(DefaultSealosContainerdConfig) {
-			return fmt.Errorf("isolated sealos-containerd config file %q does not exist", DefaultSealosContainerdConfig)
+		if !file.IsExist(sealosContainerdConfigPath) {
+			return fmt.Errorf("isolated sealos-containerd config file %q does not exist", sealosContainerdConfigPath)
 		}
-		runtime.config = DefaultSealosContainerdConfig
+		runtime.config = sealosContainerdConfigPath
 		return nil
 	}
 	runtime.config = defaultConfig

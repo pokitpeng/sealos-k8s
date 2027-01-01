@@ -18,6 +18,9 @@ package checker
 
 import (
 	"context"
+	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -63,7 +66,7 @@ func TestContainerdCheckerAllowsHostDockerAndSystemContainerd(t *testing.T) {
 				// Host may have dockerd / containerd.service / docker.sock,
 				// but no sealos-containerd or kubelet residue -> empty output.
 				return []byte(""), nil
-			case strings.Contains(cmd, "ss -Htanl"):
+			case strings.Contains(cmd, "ss -Htnl"):
 				return []byte(`LISTEN 0 128 0.0.0.0:22 0.0.0.0:*
 LISTEN 0 4096 0.0.0.0:80 0.0.0.0:*
 LISTEN 0 4096 127.0.0.1:2375 0.0.0.0:*
@@ -136,7 +139,7 @@ func TestContainerdCheckerPortConflictsRoleAware(t *testing.T) {
 	t.Run("master blocked when 6443 occupied", func(t *testing.T) {
 		fakeExec := &fakeCheckerExec{
 			cmdHandler: func(host, cmd string) ([]byte, error) {
-				if strings.Contains(cmd, "ss -Htanl") && host == "192.168.1.10:22" {
+				if strings.Contains(cmd, "ss -Htnl") && host == "192.168.1.10:22" {
 					return []byte("LISTEN 0 4096 [::]:6443 [::]:*\n"), nil
 				}
 				return []byte(""), nil
@@ -152,7 +155,7 @@ func TestContainerdCheckerPortConflictsRoleAware(t *testing.T) {
 	t.Run("worker not blocked when port 5000 occupied (master0 is registry)", func(t *testing.T) {
 		fakeExec := &fakeCheckerExec{
 			cmdHandler: func(host, cmd string) ([]byte, error) {
-				if strings.Contains(cmd, "ss -Htanl") && host == "192.168.1.11:22" {
+				if strings.Contains(cmd, "ss -Htnl") && host == "192.168.1.11:22" {
 					return []byte("LISTEN 0 4096 0.0.0.0:5000 0.0.0.0:*\n"), nil
 				}
 				return []byte(""), nil
@@ -167,7 +170,7 @@ func TestContainerdCheckerPortConflictsRoleAware(t *testing.T) {
 	t.Run("registry node blocked when registryPort occupied with override hint", func(t *testing.T) {
 		fakeExec := &fakeCheckerExec{
 			cmdHandler: func(host, cmd string) ([]byte, error) {
-				if strings.Contains(cmd, "ss -Htanl") && host == "192.168.1.10:22" {
+				if strings.Contains(cmd, "ss -Htnl") && host == "192.168.1.10:22" {
 					return []byte("docker-pr 1234 root 4u IPv4 12345 0t0 TCP *:5000 (LISTEN)\n"), nil
 				}
 				return []byte(""), nil
@@ -193,7 +196,7 @@ func TestContainerdCheckerPortConflictsRoleAware(t *testing.T) {
 	t.Run("any node blocked when kubelet healthz port 10248 occupied", func(t *testing.T) {
 		fakeExec := &fakeCheckerExec{
 			cmdHandler: func(host, cmd string) ([]byte, error) {
-				if strings.Contains(cmd, "ss -Htanl") {
+				if strings.Contains(cmd, "ss -Htnl") {
 					return []byte("LISTEN 0 128 127.0.0.1:10248 0.0.0.0:*\n"), nil
 				}
 				return []byte(""), nil
@@ -203,6 +206,98 @@ func TestContainerdCheckerPortConflictsRoleAware(t *testing.T) {
 		err := c.Check(cluster, PhasePre)
 		if err == nil || !strings.Contains(err.Error(), "10248") {
 			t.Fatalf("expected port 10248 conflict error, got %v", err)
+		}
+	})
+
+	t.Run("worker ignores control-plane-only ports 10251/10252/10257/10259 and 6443", func(t *testing.T) {
+		fakeExec := &fakeCheckerExec{
+			cmdHandler: func(host, cmd string) ([]byte, error) {
+				if strings.Contains(cmd, "ss -Htnl") && host == "192.168.1.11:22" {
+					return []byte(`LISTEN 0 4096 0.0.0.0:6443 0.0.0.0:*
+LISTEN 0 4096 0.0.0.0:2379 0.0.0.0:*
+LISTEN 0 4096 0.0.0.0:10251 0.0.0.0:*
+LISTEN 0 4096 0.0.0.0:10252 0.0.0.0:*
+LISTEN 0 4096 0.0.0.0:10257 0.0.0.0:*
+LISTEN 0 4096 0.0.0.0:10259 0.0.0.0:*
+LISTEN 0 4096 0.0.0.0:5050 0.0.0.0:*
+`), nil
+				}
+				return []byte(""), nil
+			},
+		}
+		c := &ContainerdChecker{IPs: []string{"192.168.1.11:22"}, execer: fakeExec}
+		if err := c.Check(cluster, PhasePre); err != nil {
+			t.Fatalf("worker node should not be blocked by master-only ports, got %v", err)
+		}
+	})
+
+	t.Run("master blocked when control-plane ports 10251/10252/10257/10259 occupied", func(t *testing.T) {
+		for _, port := range []string{"10251", "10252", "10257", "10259"} {
+			fakeExec := &fakeCheckerExec{
+				cmdHandler: func(host, cmd string) ([]byte, error) {
+					if strings.Contains(cmd, "ss -Htnl") && host == "192.168.1.10:22" {
+						return []byte("LISTEN 0 4096 127.0.0.1:" + port + " 0.0.0.0:*\n"), nil
+					}
+					return []byte(""), nil
+				},
+			}
+			c := &ContainerdChecker{IPs: []string{"192.168.1.10:22"}, execer: fakeExec}
+			err := c.Check(cluster, PhasePre)
+			if err == nil || !strings.Contains(err.Error(), port) {
+				t.Fatalf("expected master port %s conflict error, got %v", port, err)
+			}
+		}
+	})
+
+	t.Run("worker blocked when 10250 or 10256 occupied", func(t *testing.T) {
+		for _, port := range []string{"10250", "10256"} {
+			fakeExec := &fakeCheckerExec{
+				cmdHandler: func(host, cmd string) ([]byte, error) {
+					if strings.Contains(cmd, "ss -Htnl") && host == "192.168.1.11:22" {
+						return []byte("LISTEN 0 4096 0.0.0.0:" + port + " 0.0.0.0:*\n"), nil
+					}
+					return []byte(""), nil
+				},
+			}
+			c := &ContainerdChecker{IPs: []string{"192.168.1.11:22"}, execer: fakeExec}
+			err := c.Check(cluster, PhasePre)
+			if err == nil || !strings.Contains(err.Error(), port) {
+				t.Fatalf("expected worker port %s conflict error, got %v", port, err)
+			}
+		}
+	})
+
+	t.Run("ESTAB and TIME-WAIT outbound connections do not trigger false port conflict", func(t *testing.T) {
+		fakeExec := &fakeCheckerExec{
+			cmdHandler: func(host, cmd string) ([]byte, error) {
+				if strings.Contains(cmd, "ss -Htnl") {
+					return []byte(`ESTAB 0 0 192.168.1.10:49152 192.168.1.20:6443
+TIME-WAIT 0 0 192.168.1.10:6443 192.168.1.20:51234
+ESTAB 0 0 192.168.1.10:10250 192.168.1.11:42000
+TIME-WAIT 0 0 127.0.0.1:5000 127.0.0.1:38210
+`), nil
+				}
+				return []byte(""), nil
+			},
+		}
+		c := &ContainerdChecker{IPs: []string{"192.168.1.10:22"}, execer: fakeExec}
+		if err := c.Check(cluster, PhasePre); err != nil {
+			t.Fatalf("expected ESTAB/TIME-WAIT connections to be ignored, got %v", err)
+		}
+	})
+
+	t.Run("missing ss and lsof warns and skips without failing", func(t *testing.T) {
+		fakeExec := &fakeCheckerExec{
+			cmdHandler: func(host, cmd string) ([]byte, error) {
+				if strings.Contains(cmd, "ss -Htnl") {
+					return []byte(listenPortsToolMissingMarker + "\n"), nil
+				}
+				return []byte(""), nil
+			},
+		}
+		c := &ContainerdChecker{IPs: []string{"192.168.1.10:22"}, execer: fakeExec}
+		if err := c.Check(cluster, PhasePre); err != nil {
+			t.Fatalf("expected missing port-check tools to warn and continue, got %v", err)
 		}
 	})
 }
@@ -262,6 +357,17 @@ default via fe80::1 dev eth0
 `,
 			wantErrSubstr: "podSubnet (fd00:10:244::/56) overlaps with host network fd00:10:244:1::/64 (interface eth0)",
 		},
+		{
+			name:          "default 0.0.0.0/0, ::/0, local and broadcast routes are ignored",
+			podSubnet:     "100.64.0.0/10,fd00:10:244::/56",
+			serviceSubnet: "10.96.0.0/22",
+			ipOutput: `0.0.0.0/0 via 192.168.1.1 dev eth0
+::/0 via fe80::1 dev eth0
+local 100.64.0.1 dev lo proto kernel scope host src 100.64.0.1
+broadcast 10.96.0.255 dev eth0 proto kernel scope link src 10.96.0.1
+192.168.1.0/24 dev eth0 proto kernel scope link src 192.168.1.10
+`,
+		},
 	}
 
 	for _, tc := range tests {
@@ -296,5 +402,104 @@ default via fe80::1 dev eth0
 				t.Fatalf("error = %v, want substring %q", err, tc.wantErrSubstr)
 			}
 		})
+	}
+}
+
+func TestResolveContainerdCheckerOptionsSpecEnvCRIEndpoint(t *testing.T) {
+	cluster := &v2.Cluster{
+		Spec: v2.ClusterSpec{
+			Hosts: []v2.Host{{Roles: []string{v2.MASTER}, IPS: []string{"192.168.1.10:22"}}},
+			Env: []string{
+				v2.ImageCRIEndpointSysKey + "=unix:///run/custom-cri/containerd.sock",
+				"registryPort=5009",
+			},
+		},
+	}
+	opts := resolveContainerdCheckerOptions(cluster, ContainerdCheckerOptions{})
+	if opts.CRIEndpoint != "/run/custom-cri/containerd.sock" {
+		t.Fatalf("CRIEndpoint = %q, want /run/custom-cri/containerd.sock", opts.CRIEndpoint)
+	}
+	if opts.RegistryPort != "5009" {
+		t.Fatalf("RegistryPort = %q, want 5009", opts.RegistryPort)
+	}
+}
+
+func TestCRICtlCheckerIsolatedPathDerivationAndQuoting(t *testing.T) {
+	tmpDir := t.TempDir()
+	binDir := filepath.Join(tmpDir, "my cri bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatalf("mkdir binDir: %v", err)
+	}
+	fakeCrictl := filepath.Join(binDir, "crictl")
+	if err := os.WriteFile(fakeCrictl, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatalf("write fake crictl: %v", err)
+	}
+	cfgDir := filepath.Join(tmpDir, "sealos'cfg")
+
+	isolatedCluster := &v2.Cluster{
+		Status: v2.ClusterStatus{
+			Mounts: []v2.MountImage{
+				{
+					Type: v2.RootfsImage,
+					Env: map[string]string{
+						v2.ImageCRIConfigSysKey:   filepath.Join(cfgDir, "config.toml"),
+						v2.ImageCRIBinDirSysKey:   binDir,
+						v2.ImageCRIEndpointSysKey: "/run/sealos-containerd/containerd.sock",
+					},
+				},
+			},
+		},
+	}
+
+	gotCfg := resolveCRICtlConfigPath(isolatedCluster)
+	wantCfg := filepath.Join(cfgDir, "crictl.yaml")
+	if gotCfg != wantCfg {
+		t.Fatalf("resolveCRICtlConfigPath() = %q, want %q", gotCfg, wantCfg)
+	}
+
+	gotBin, err := resolveCRICtlBinaryPath(isolatedCluster, func(string) (string, error) {
+		return "/usr/bin/crictl", nil
+	})
+	if err != nil {
+		t.Fatalf("resolveCRICtlBinaryPath() error = %v", err)
+	}
+	if gotBin != fakeCrictl {
+		t.Fatalf("resolveCRICtlBinaryPath() = %q, want %q", gotBin, fakeCrictl)
+	}
+
+	cmd := buildCRICtlCommand(gotBin, gotCfg, true)
+	wantCmd := shellSingleQuote(fakeCrictl) + " --config " + shellSingleQuote(wantCfg)
+	if cmd != wantCmd {
+		t.Fatalf("buildCRICtlCommand() = %q, want %q", cmd, wantCmd)
+	}
+
+	// Missing isolated binary must fail closed rather than falling back to host PATH.
+	missingBinCluster := &v2.Cluster{
+		Status: v2.ClusterStatus{
+			Mounts: []v2.MountImage{
+				{
+					Type: v2.RootfsImage,
+					Env: map[string]string{
+						v2.ImageCRIBinDirSysKey: filepath.Join(tmpDir, "missing-bin"),
+					},
+				},
+			},
+		},
+	}
+	if _, err := resolveCRICtlBinaryPath(missingBinCluster, func(string) (string, error) {
+		return "/usr/bin/crictl", nil
+	}); err == nil {
+		t.Fatal("expected missing isolated crictl binary to fail closed instead of falling back to LookPath")
+	}
+
+	// Legacy cluster without isolated env falls back to /etc/crictl.yaml and LookPath.
+	legacyCluster := &v2.Cluster{}
+	if got := resolveCRICtlConfigPath(legacyCluster); got != legacyCRICtlConfig {
+		t.Fatalf("legacy resolveCRICtlConfigPath() = %q, want %q", got, legacyCRICtlConfig)
+	}
+	if _, err := resolveCRICtlBinaryPath(legacyCluster, func(string) (string, error) {
+		return "", errors.New("not found")
+	}); err == nil {
+		t.Fatal("expected legacy LookPath error to propagate")
 	}
 }

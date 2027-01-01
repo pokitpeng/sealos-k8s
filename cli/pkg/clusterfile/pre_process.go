@@ -11,6 +11,10 @@
 // WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 // See the License for the specific language governing permissions and
 // limitations under the License.
+//
+// Modified Notice (sealos-k8s, 2027-01-01):
+// - Persist and replay the first Process() error across repeated sync.Once calls
+//   so subsequent callers never observe a silent nil error.
 
 package clusterfile
 
@@ -37,12 +41,12 @@ type PreProcessor interface {
 	Process() error
 }
 
-func (c *ClusterFile) Process() (err error) {
+func (c *ClusterFile) Process() error {
 	if !fileutil.IsExist(c.path) {
 		return ErrClusterFileNotExists
 	}
 	c.once.Do(func() {
-		err = func() error {
+		c.processErr = func() error {
 			clusterFileData, err := c.loadClusterFile()
 			if err != nil {
 				if os.IsNotExist(err) {
@@ -54,7 +58,7 @@ func (c *ClusterFile) Process() (err error) {
 			return c.decode(clusterFileData)
 		}()
 	})
-	return err
+	return c.processErr
 }
 
 func (c *ClusterFile) loadClusterFile() ([]byte, error) {

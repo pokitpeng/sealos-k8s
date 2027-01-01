@@ -113,6 +113,14 @@ evictionHard:
   nodefs.available: "10%"
 ```
 
+### 3.4 宿主机内核参数（`sysctl`）基线与共存保护
+
+为避免集群部署影响存量宿主机业务端口、大内存内核上限或上层节点治理组件（如 `99-*.conf` / `kongming-node-sysctl`），`sealos-k8s` 对宿主机 `sysctl` 落盘采用以下保护策略：
+
+- **数字前缀规范与平滑兼容**：主配置文件命名为 `/etc/sysctl.d/90-sealos-k8s.conf`，排在发行版默认配置之后、低于 `99-*.conf` 上层治理配置；安装（`init-kube.sh`）与卸载（`clean-kube.sh`）时均会自动清理旧版遗留的 `/etc/sysctl.d/sealos-k8s.conf`，避免升级或卸载后出现双文件残留。
+- **移除高风险端口段覆写**：不再设置 `net.ipv4.ip_local_port_range=1024 65535`，保留宿主机内核默认（通常为 `32768 60999`）或既有配置，防止临时出站端口抢占存量业务监听端口及 `30000-32767` NodePort 段。
+- **5 项资源上限采用 `floor`（只升不降）幂等渲染**：对 `fs.inotify.max_user_instances`（`8192`）、`fs.inotify.max_user_watches`（`1048576`）、`fs.file-max`（`1048576`）、`vm.max_map_count`（`2147483642`）与 `net.core.somaxconn`（`65535`）5 项基线参数，安装期通过纯 Bash 任意精度非负整数比较探测宿主机 `/proc/sys` 当前值——仅当宿主机当前值**严格大于**目标基线时跳过写入（以注释记录，绝不降级大内存宿主机的现有高值），当宿主机当前值小于或等于目标值时均正常落盘，保证重复安装幂等且重启后不回退；`/proc/sys` 缺失或异常时安全回退写入基线值。
+
 ---
 
 ## 4. GPU 机器共存指南（宿主机已装驱动 + Docker `nvidia-container-runtime`）

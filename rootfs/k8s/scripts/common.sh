@@ -14,7 +14,8 @@
 # limitations under the License.
 #
 # Modified for sealos-k8s: safe port checks (ss -> lsof LISTEN fallback), socket/dir-aware path checks,
-# service residue checks, and warn-only firewall preflight notice (never stops/disables host firewall).
+# service residue checks, warn-only firewall preflight notice (never stops/disables host firewall),
+# and floor-only idempotent sysctl baseline rendering (render_sealos_sysctl_conf).
 
 timestamp() {
   date +"%Y-%m-%d %T"
@@ -197,4 +198,121 @@ check_port_inuse() {
   for port in "${ports[@]}"; do
     check_single_port_inuse "${port}"
   done
+}
+
+_sysctl_trim() {
+  local s="$1"
+  s="${s#"${s%%[![:space:]]*}"}"
+  s="${s%"${s##*[![:space:]]}"}"
+  printf '%s' "$s"
+}
+
+# Pure Bash arbitrary-precision non-negative integer comparison: returns 0 iff a > b.
+_sysctl_uint_gt() {
+  local a b
+  a="$(_sysctl_trim "$1")"
+  b="$(_sysctl_trim "$2")"
+
+  if [[ ! "${a}" =~ ^[0-9]+$ || ! "${b}" =~ ^[0-9]+$ ]]; then
+    return 1
+  fi
+
+  local stripped
+  stripped="${a#"${a%%[!0]*}"}"
+  a="${stripped:-0}"
+  stripped="${b#"${b%%[!0]*}"}"
+  b="${stripped:-0}"
+
+  if (( ${#a} > ${#b} )); then
+    return 0
+  elif (( ${#a} < ${#b} )); then
+    return 1
+  fi
+
+  local i da db
+  for (( i = 0; i < ${#a}; i++ )); do
+    da="${a:i:1}"
+    db="${b:i:1}"
+    if (( 10#${da} > 10#${db} )); then
+      return 0
+    elif (( 10#${da} < 10#${db} )); then
+      return 1
+    fi
+  done
+  return 1
+}
+
+_sysctl_is_floor_key() {
+  case "$1" in
+  fs.inotify.max_user_instances | fs.inotify.max_user_watches | fs.file-max | vm.max_map_count | net.core.somaxconn)
+    return 0
+    ;;
+  *)
+    return 1
+    ;;
+  esac
+}
+
+# Render 90-sealos-k8s.conf atomically with floor (never-downgrade) semantics for resource limits.
+# Only skips a floor key when the host value is strictly greater than the target baseline,
+# so re-running init-kube.sh when host_val == target_val still persists the baseline idempotently.
+render_sealos_sysctl_conf() {
+  local src_conf="$1"
+  local dst_conf="$2"
+  local proc_sys_dir="${PROC_SYS_DIR:-/proc/sys}"
+
+  if [ ! -r "${src_conf}" ]; then
+    error "Sysctl source config not readable: ${src_conf}"
+  fi
+
+  local dst_dir
+  dst_dir="$(dirname "${dst_conf}")"
+  mkdir -p "${dst_dir}"
+
+  local tmp_file
+  tmp_file="$(mktemp "${dst_dir}/.90-sealos-k8s.conf.XXXXXX")"
+
+  local line trimmed raw_key raw_val key target_val proc_path host_val
+  if ! {
+    while IFS= read -r line || [ -n "${line}" ]; do
+      trimmed="$(_sysctl_trim "${line}")"
+      if [ -z "${trimmed}" ] || [[ "${trimmed}" == \#* ]] || [[ "${trimmed}" == \;* ]] || [[ "${line}" != *=* ]]; then
+        printf '%s\n' "${line}"
+        continue
+      fi
+
+      raw_key="${line%%=*}"
+      raw_val="${line#*=}"
+      key="$(_sysctl_trim "${raw_key}")"
+      target_val="$(_sysctl_trim "${raw_val}")"
+
+      if _sysctl_is_floor_key "${key}" && [[ "${target_val}" =~ ^[0-9]+$ ]]; then
+        proc_path="${proc_sys_dir}/${key//./\/}"
+        host_val=""
+        if [ -f "${proc_path}" ] && [ -r "${proc_path}" ]; then
+          host_val="$(cat "${proc_path}" 2>/dev/null || true)"
+          host_val="$(_sysctl_trim "${host_val}")"
+        fi
+
+        if [[ "${host_val}" =~ ^[0-9]+$ ]] && _sysctl_uint_gt "${host_val}" "${target_val}"; then
+          printf '# %s = %s (skipped: host value %s > %s)\n' "${key}" "${target_val}" "${host_val}" "${target_val}"
+          continue
+        fi
+      fi
+
+      printf '%s\n' "${line}"
+    done <"${src_conf}"
+  } >"${tmp_file}"; then
+    rm -f "${tmp_file}"
+    return 1
+  fi
+
+  chmod 0644 "${tmp_file}" || {
+    rm -f "${tmp_file}"
+    return 1
+  }
+  mv -f "${tmp_file}" "${dst_conf}" || {
+    rm -f "${tmp_file}"
+    return 1
+  }
 }

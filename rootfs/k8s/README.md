@@ -5,6 +5,6 @@
 ## 现代版本适配要点
 
 - 移除 kubelet 已废弃/删除的命令行参数（`--container-runtime=remote`、`--pod-infra-container-image`、`--runtime-request-timeout`、`--container-runtime-endpoint`、`--image-service-endpoint`），统一由 `KubeletConfiguration`（`/var/lib/kubelet/config.yaml`）配置。
-- `sysctl` 配置改为写入 `/etc/sysctl.d/` drop-in 文件，兼容无 `/etc/sysctl.conf` 的现代 Linux 发行版。
+- `sysctl` 配置改为写入 `/etc/sysctl.d/90-sealos-k8s.conf` drop-in 文件（排在发行版默认配置之后、低于 `99-*.conf` 上层治理配置，并在安装/卸载时自动清理遗留的 `sealos-k8s.conf`），兼容无 `/etc/sysctl.conf` 的现代 Linux 发行版；已移除高风险的 `net.ipv4.ip_local_port_range=1024 65535`，补齐 `fs.inotify.max_user_instances` / `fs.inotify.max_user_watches` 等 5 项资源上限基线，并在安装期对这 5 项采用只升不降（`floor`）的幂等渲染逻辑，避免降级大内存或存量宿主机已有配置。
 - `image-cri-shim` 显式依赖 `containerd.service`，启动后等待 CRI shim socket 就绪，并支持无密码仓库模式。
 - 端口检查优先使用 `lsof`，在未安装 `lsof` 的节点自动回退至 `ss`。

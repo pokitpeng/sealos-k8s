@@ -13,13 +13,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# Modified for sealos-k8s: idempotent /etc/sysctl.d drop-in, non-destructive firewall handling,
-# isolated /opt/sealos-cri/bin/crictl usage, and K8s v1.34+ compatibility.
+# Modified for sealos-k8s: idempotent floor-rendered 90-sealos-k8s.conf drop-in (with legacy sealos-k8s.conf cleanup),
+# non-destructive firewall handling, isolated /opt/sealos-cri/bin/crictl usage, and K8s v1.34+ compatibility.
 
 set -euo pipefail
 
 cd "$(dirname "$0")" >/dev/null 2>&1 || exit 1
 readonly BIN_DIR=${BIN_DIR:-/usr/bin}
+readonly SYSCTL_D_DIR=${SYSCTL_D_DIR:-/etc/sysctl.d}
 readonly CRI_BIN_DIR=${SEALOS_SYS_CRI_BIN_DIR:-/opt/sealos-cri/bin}
 readonly CRI_SOCK_RAW=${SEALOS_SYS_CRI_ENDPOINT:-/run/sealos-containerd/containerd.sock}
 readonly CRI_ENDPOINT="unix://${CRI_SOCK_RAW#unix://}"
@@ -35,9 +36,15 @@ install -m 0755 ../scripts/kubelet-post-stop.sh "${BIN_DIR}/kubelet-post-stop.sh
 
 source common.sh
 
-# Write sysctl drop-in (idempotent and compatible with distros without /etc/sysctl.conf)
-mkdir -p /etc/sysctl.d
-cp -f ../etc/sysctl.d/*.conf /etc/sysctl.d/
+# Write sysctl drop-in (idempotent, floor-only for resource limits, and compatible with distros without /etc/sysctl.conf)
+mkdir -p "${SYSCTL_D_DIR}"
+rm -f "${SYSCTL_D_DIR}/sealos-k8s.conf"
+render_sealos_sysctl_conf ../etc/sysctl.d/90-sealos-k8s.conf "${SYSCTL_D_DIR}/90-sealos-k8s.conf"
+for sysctl_conf in ../etc/sysctl.d/*.conf; do
+  if [ -f "${sysctl_conf}" ] && [ "$(basename "${sysctl_conf}")" != "90-sealos-k8s.conf" ]; then
+    install -m 0644 "${sysctl_conf}" "${SYSCTL_D_DIR}/$(basename "${sysctl_conf}")"
+  fi
+done
 bash "${BIN_DIR}/kubelet-pre-start.sh"
 
 sealos_b='### sealos begin ###'

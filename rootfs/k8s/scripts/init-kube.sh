@@ -38,8 +38,8 @@ source common.sh
 
 # Write sysctl drop-in (idempotent, floor-only for resource limits, and compatible with distros without /etc/sysctl.conf)
 mkdir -p "${SYSCTL_D_DIR}"
-rm -f "${SYSCTL_D_DIR}/sealos-k8s.conf"
 render_sealos_sysctl_conf ../etc/sysctl.d/90-sealos-k8s.conf "${SYSCTL_D_DIR}/90-sealos-k8s.conf"
+rm -f "${SYSCTL_D_DIR}/sealos-k8s.conf"
 for sysctl_conf in ../etc/sysctl.d/*.conf; do
   if [ -f "${sysctl_conf}" ] && [ "$(basename "${sysctl_conf}")" != "90-sealos-k8s.conf" ]; then
     install -m 0644 "${sysctl_conf}" "${SYSCTL_D_DIR}/$(basename "${sysctl_conf}")"

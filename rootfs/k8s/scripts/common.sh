@@ -261,58 +261,69 @@ render_sealos_sysctl_conf() {
   local dst_conf="$2"
   local proc_sys_dir="${PROC_SYS_DIR:-/proc/sys}"
 
-  if [ ! -r "${src_conf}" ]; then
-    error "Sysctl source config not readable: ${src_conf}"
+  if [ ! -f "${src_conf}" ] || [ ! -r "${src_conf}" ]; then
+    error "Sysctl source config is not a readable regular file: ${src_conf}"
+  fi
+
+  if [ -d "${dst_conf}" ] && [ ! -L "${dst_conf}" ]; then
+    error "Sysctl destination path is a directory: ${dst_conf}"
   fi
 
   local dst_dir
   dst_dir="$(dirname "${dst_conf}")"
-  mkdir -p "${dst_dir}"
 
-  local tmp_file
-  tmp_file="$(mktemp "${dst_dir}/.90-sealos-k8s.conf.XXXXXX")"
+  (
+    set -euo pipefail
 
-  local line trimmed raw_key raw_val key target_val proc_path host_val
-  if ! {
-    while IFS= read -r line || [ -n "${line}" ]; do
-      trimmed="$(_sysctl_trim "${line}")"
-      if [ -z "${trimmed}" ] || [[ "${trimmed}" == \#* ]] || [[ "${trimmed}" == \;* ]] || [[ "${line}" != *=* ]]; then
-        printf '%s\n' "${line}"
-        continue
+    tmp_file=""
+    cleanup_tmp() {
+      if [ -n "${tmp_file}" ]; then
+        rm -f "${tmp_file}"
+        tmp_file=""
       fi
+    }
+    trap 'cleanup_tmp' EXIT
+    trap 'cleanup_tmp; exit 130' INT
+    trap 'cleanup_tmp; exit 143' TERM
 
-      raw_key="${line%%=*}"
-      raw_val="${line#*=}"
-      key="$(_sysctl_trim "${raw_key}")"
-      target_val="$(_sysctl_trim "${raw_val}")"
+    mkdir -p "${dst_dir}"
+    tmp_file="$(mktemp "${dst_dir}/.90-sealos-k8s.conf.XXXXXX")"
 
-      if _sysctl_is_floor_key "${key}" && [[ "${target_val}" =~ ^[0-9]+$ ]]; then
-        proc_path="${proc_sys_dir}/${key//./\/}"
-        host_val=""
-        if [ -f "${proc_path}" ] && [ -r "${proc_path}" ]; then
-          host_val="$(cat "${proc_path}" 2>/dev/null || true)"
-          host_val="$(_sysctl_trim "${host_val}")"
-        fi
-
-        if [[ "${host_val}" =~ ^[0-9]+$ ]] && _sysctl_uint_gt "${host_val}" "${target_val}"; then
-          printf '# %s = %s (skipped: host value %s > %s)\n' "${key}" "${target_val}" "${host_val}" "${target_val}"
+    line=""
+    {
+      while IFS= read -r line || [ -n "${line}" ]; do
+        line="${line%$'\r'}"
+        trimmed="$(_sysctl_trim "${line}")"
+        if [ -z "${trimmed}" ] || [[ "${trimmed}" == \#* ]] || [[ "${trimmed}" == \;* ]] || [[ "${line}" != *=* ]]; then
+          printf '%s\n' "${line}"
           continue
         fi
-      fi
 
-      printf '%s\n' "${line}"
-    done <"${src_conf}"
-  } >"${tmp_file}"; then
-    rm -f "${tmp_file}"
-    return 1
-  fi
+        raw_key="${line%%=*}"
+        raw_val="${line#*=}"
+        key="$(_sysctl_trim "${raw_key}")"
+        target_val="$(_sysctl_trim "${raw_val}")"
 
-  chmod 0644 "${tmp_file}" || {
-    rm -f "${tmp_file}"
-    return 1
-  }
-  mv -f "${tmp_file}" "${dst_conf}" || {
-    rm -f "${tmp_file}"
-    return 1
-  }
+        if _sysctl_is_floor_key "${key}" && [[ "${target_val}" =~ ^[0-9]+$ ]]; then
+          proc_path="${proc_sys_dir}/${key//./\/}"
+          host_val=""
+          if [ -f "${proc_path}" ] && [ -r "${proc_path}" ]; then
+            host_val="$(cat "${proc_path}" 2>/dev/null || true)"
+            host_val="$(_sysctl_trim "${host_val}")"
+          fi
+
+          if [[ "${host_val}" =~ ^[0-9]+$ ]] && _sysctl_uint_gt "${host_val}" "${target_val}"; then
+            printf '# %s = %s (skipped: host value %s > %s)\n' "${key}" "${target_val}" "${host_val}" "${target_val}"
+            continue
+          fi
+        fi
+
+        printf '%s\n' "${line}"
+      done <"${src_conf}"
+    } >"${tmp_file}"
+
+    chmod 0644 "${tmp_file}"
+    mv -f "${tmp_file}" "${dst_conf}"
+    tmp_file=""
+  )
 }

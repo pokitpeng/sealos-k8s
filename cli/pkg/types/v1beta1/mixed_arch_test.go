@@ -222,6 +222,46 @@ func TestReplaceRootfsImageUpgradesLegacyEmptyArchToExplicitArch(t *testing.T) {
 	}
 }
 
+func TestReplaceRootfsImageLegacyEmptyArchCrossArchOperator(t *testing.T) {
+	// Explicitly test a cluster architecture different from runtime.GOARCH
+	// (e.g., upgrading an arm64 legacy cluster from an amd64 operator host, or vice versa).
+	nonHostArch := "arm64"
+	if runtime.GOARCH == "arm64" {
+		nonHostArch = "amd64"
+	}
+
+	cluster := &Cluster{}
+	cluster.Spec.Image = []string{
+		"ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.34.13",
+		"ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.35.12",
+	}
+	cluster.Status.Mounts = []MountImage{
+		{
+			Name:      "legacy-old",
+			Type:      RootfsImage,
+			ImageName: "ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.34.13",
+			Arch:      "",
+			Labels:    map[string]string{ImageKubeVersionKey: "v1.34.13"},
+		},
+		{
+			Name:      "explicit-new-non-host",
+			Type:      RootfsImage,
+			ImageName: "ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.35.12",
+			Arch:      nonHostArch,
+			Labels:    map[string]string{ImageKubeVersionKey: "v1.35.12"},
+		},
+	}
+
+	cluster.ReplaceRootfsImage()
+
+	if len(cluster.Status.Mounts) != 1 || cluster.Status.Mounts[0].Name != "explicit-new-non-host" || cluster.Status.Mounts[0].Arch != nonHostArch {
+		t.Fatalf("expected legacy empty-arch mount folded into sole explicit arch %s and replaced, got %+v", nonHostArch, cluster.Status.Mounts)
+	}
+	if len(cluster.Spec.Image) != 1 || cluster.Spec.Image[0] != "ghcr.io/pokitpeng/sealos-k8s/kubernetes:v1.35.12" {
+		t.Fatalf("expected old image removed from Spec.Image, got %v", cluster.Spec.Image)
+	}
+}
+
 func TestSelectAppMountsForArch(t *testing.T) {
 	mounts := []MountImage{
 		{Name: "rootfs-amd64", Type: RootfsImage, ImageName: "k8s:v1.36.8", Arch: "amd64"},

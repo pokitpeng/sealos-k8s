@@ -150,6 +150,7 @@ func (c *InstallProcessor) resolveClusterArchs(cluster *v2.Cluster) []string {
 	hosts := uniqueHostList(
 		cluster.GetMasterIPAndPortList(),
 		cluster.GetNodeIPAndPortList(),
+		cluster.GetRegistryIPAndPortList(),
 	)
 	if len(hosts) > 0 {
 		detectFn := c.detectHostsArchFn
@@ -212,12 +213,9 @@ func (c *InstallProcessor) ensureHostArchsForRootfsUpgrade(cluster *v2.Cluster, 
 	hosts := uniqueHostList(
 		cluster.GetMasterIPAndPortList(),
 		cluster.GetNodeIPAndPortList(),
+		cluster.GetRegistryIPAndPortList(),
 	)
 	if len(hosts) == 0 {
-		return clusterArchs, nil
-	}
-	needProbe := len(clusterArchs) > 1 || (len(clusterArchs) == 1 && clusterArchs[0] != goruntime.GOARCH)
-	if !needProbe {
 		return clusterArchs, nil
 	}
 
@@ -231,7 +229,24 @@ func (c *InstallProcessor) ensureHostArchsForRootfsUpgrade(cluster *v2.Cluster, 
 		}
 	}
 	if allCovered {
-		return clusterArchs, nil
+		merged := make(map[string]struct{}, len(clusterArchs)+len(c.hostArchs))
+		for _, a := range clusterArchs {
+			if norm := v2.NormalizeArch(a); norm != "" {
+				merged[norm] = struct{}{}
+			}
+		}
+		for _, h := range hosts {
+			if norm := v2.NormalizeArch(c.hostArchs[h]); norm != "" {
+				merged[norm] = struct{}{}
+			}
+		}
+		archs := make([]string, 0, len(merged))
+		for a := range merged {
+			archs = append(archs, a)
+		}
+		sort.Strings(archs)
+		c.clusterArchs = archs
+		return archs, nil
 	}
 
 	detectFn := c.detectHostsArchFn
@@ -269,14 +284,36 @@ func (c *InstallProcessor) ensureHostArchsForRootfsUpgrade(cluster *v2.Cluster, 
 	return archs, nil
 }
 
+// rootfsUpgradePreservedEnvKeys defines the explicit allowlist of cluster
+// instance-level environment keys inherited from the previous RootfsImage
+// during an upgrade. Image-level defaults (such as sandboxImage,
+// SEALOS_SYS_KUBE_VERSION, SEALOS_SYS_IMAGE_ENDPOINT, etc.) always come from
+// the target RootfsImage unless explicitly overridden in Cluster.Spec.Env or
+// CLI ExtraEnvs.
+var rootfsUpgradePreservedEnvKeys = map[string]struct{}{
+	v2.ImageCRIEndpointSysKey: {},
+	v2.ImageCRIConfigSysKey:   {},
+	v2.ImageCRIBinDirSysKey:   {},
+	"criData":                 {},
+	"registryData":            {},
+	"registryConfig":          {},
+	"registryDomain":          {},
+	"registryPort":            {},
+	"registryUsername":        {},
+	"registryPassword":        {},
+	"defaultVIP":              {},
+	"disableApparmor":         {},
+}
+
 func mergeRootfsUpgradeEnv(imageDefaults, existingRootfsEnv, specEnv, extraEnvs map[string]string, kubeVersion string) map[string]string {
 	var preservedExisting map[string]string
 	if len(existingRootfsEnv) > 0 {
-		preservedExisting = make(map[string]string, len(existingRootfsEnv))
 		for k, v := range existingRootfsEnv {
-			// Do not let the previous rootfs's version stamp clobber the new image's version.
-			if k == v2.ImageKubeVersionEnvSysKey && kubeVersion != "" {
+			if _, ok := rootfsUpgradePreservedEnvKeys[k]; !ok {
 				continue
+			}
+			if preservedExisting == nil {
+				preservedExisting = make(map[string]string)
 			}
 			preservedExisting[k] = v
 		}
@@ -292,6 +329,52 @@ func mergeRootfsUpgradeEnv(imageDefaults, existingRootfsEnv, specEnv, extraEnvs 
 		}
 	}
 	return merged
+}
+
+func inspectOrPullImageForArchs(bdah buildah.Interface, image string, clusterArchs []string) (*buildah.InspectOutput, error) {
+	oci, err := inspectImageForArchs(bdah, image, clusterArchs)
+	if err == nil {
+		return oci, nil
+	}
+
+	if len(clusterArchs) == 1 && clusterArchs[0] == goruntime.GOARCH {
+		if pullErr := bdah.Pull([]string{image}, buildah.WithPullPolicyOption(buildah.PullIfMissing.String())); pullErr == nil {
+			if retryOCI, retryErr := inspectImageForArchs(bdah, image, clusterArchs); retryErr == nil {
+				return retryOCI, nil
+			}
+		}
+		return nil, err
+	}
+
+	if resolver, ok := bdah.(buildah.PlatformImageResolver); ok {
+		for _, arch := range clusterArchs {
+			pf := ociv1.Platform{OS: "linux", Architecture: arch}
+			resolved, resErr := resolver.ResolveImageForPlatform(image, pf)
+			if resErr != nil || resolved == "" {
+				continue
+			}
+			if pullErr := bdah.Pull(
+				[]string{resolved},
+				buildah.WithPullPolicyOption(buildah.PullIfMissing.String()),
+				buildah.WithPlatformOption(pf),
+			); pullErr == nil {
+				if retryOCI, retryErr := inspectImageForArchs(bdah, image, clusterArchs); retryErr == nil {
+					return retryOCI, nil
+				}
+			}
+		}
+	}
+
+	pullOpts := []buildah.FlagSetter{buildah.WithPullPolicyOption(buildah.PullIfMissing.String())}
+	if len(clusterArchs) == 1 && clusterArchs[0] != "" {
+		pullOpts = append(pullOpts, buildah.WithPlatformOption(ociv1.Platform{OS: "linux", Architecture: clusterArchs[0]}))
+	}
+	if pullErr := bdah.Pull([]string{image}, pullOpts...); pullErr == nil {
+		if retryOCI, retryErr := inspectImageForArchs(bdah, image, clusterArchs); retryErr == nil {
+			return retryOCI, nil
+		}
+	}
+	return nil, err
 }
 
 func mountRootfsImageForArchs(
@@ -342,7 +425,10 @@ func mountRootfsImageForArchs(
 			targetArch = archs[0]
 		}
 		mount.Env = mergeRootfsUpgradeEnv(mount.Env, existingEnvForArch(targetArch), specEnv, extraEnvs, mount.KubeVersion())
-		cluster.Status.Mounts = upsertMountByImageAndArch(cluster.Status.Mounts, *mount)
+		// Append rather than overwriting any existing mount slot so same-tag
+		// ForceOverride upgrades preserve old mounts/containers until
+		// UpgradeIfNeed succeeds and ReplaceRootfsImage atomically swaps them.
+		cluster.Status.Mounts = append(cluster.Status.Mounts, *mount)
 		return []v2.MountImage{*mount}, nil
 	}
 
@@ -408,9 +494,10 @@ func mountRootfsImageForArchs(
 		staged = append(staged, *mount)
 	}
 
-	for _, m := range staged {
-		cluster.Status.Mounts = upsertMountByImageAndArch(cluster.Status.Mounts, m)
-	}
+	// Append staged mounts rather than overwriting existing slots so same-tag
+	// ForceOverride upgrades keep old mounts/containers intact until
+	// UpgradeIfNeed succeeds and ReplaceRootfsImage atomically swaps them.
+	cluster.Status.Mounts = append(cluster.Status.Mounts, staged...)
 	return staged, nil
 }
 
@@ -423,12 +510,7 @@ func (c *InstallProcessor) PreProcess(cluster *v2.Cluster) error {
 	imageTypeByName := make(map[string]string, len(c.NewImages))
 	kubeVersionByName := make(map[string]string, len(c.NewImages))
 	for _, image := range c.NewImages {
-		oci, err := inspectImageForArchs(c.Buildah, image, clusterArchs)
-		if err != nil && len(clusterArchs) == 1 && clusterArchs[0] == goruntime.GOARCH {
-			if pullErr := c.Buildah.Pull([]string{image}, buildah.WithPullPolicyOption(buildah.PullIfMissing.String())); pullErr == nil {
-				oci, err = inspectImageForArchs(c.Buildah, image, clusterArchs)
-			}
-		}
+		oci, err := inspectOrPullImageForArchs(c.Buildah, image, clusterArchs)
 		if err != nil {
 			return err
 		}
@@ -452,12 +534,30 @@ func (c *InstallProcessor) PreProcess(cluster *v2.Cluster) error {
 	// Pre-validate Kubernetes upgrade semver before probing/pulling/mounting
 	// so invalid jumps or downgrades fail closed without touching cluster state.
 	if imageTypes.Has(string(v2.RootfsImage)) {
-		if currRootfs := cluster.GetRootfsImage(); currRootfs != nil && currRootfs.KubeVersion() != "" {
-			for _, img := range c.NewImages {
-				if imageTypeByName[img] == string(v2.RootfsImage) && kubeVersionByName[img] != "" {
-					if err := validateKubeUpgradeVersion(currRootfs.KubeVersion(), kubeVersionByName[img]); err != nil {
-						return err
-					}
+		var rootfsImages []string
+		seenRootfs := sets.NewString()
+		for _, img := range c.NewImages {
+			if imageTypeByName[img] == string(v2.RootfsImage) && !seenRootfs.Has(img) {
+				seenRootfs.Insert(img)
+				rootfsImages = append(rootfsImages, img)
+			}
+		}
+		if len(rootfsImages) > 1 {
+			return fmt.Errorf("cannot apply multiple different RootfsImages in a single command (%s); upgrade one RootfsImage at a time", strings.Join(rootfsImages, ", "))
+		}
+
+		existingRootfsMounts := cluster.GetRootfsImages()
+		for _, img := range rootfsImages {
+			targetVer := kubeVersionByName[img]
+			if targetVer == "" {
+				continue
+			}
+			for _, currRootfs := range existingRootfsMounts {
+				if currRootfs.KubeVersion() == "" {
+					continue
+				}
+				if err := validateKubeUpgradeVersion(currRootfs.KubeVersion(), targetVer); err != nil {
+					return err
 				}
 			}
 		}
@@ -497,24 +597,50 @@ func (c *InstallProcessor) PreProcess(cluster *v2.Cluster) error {
 	}
 	cluster.Status.Mounts = mounts
 
+	origMounts := append([]v2.MountImage(nil), cluster.Status.Mounts...)
+	origSpecImages := append([]string(nil), cluster.Spec.Image...)
+	origNewMountsLen := len(c.NewMounts)
+	committed := false
+	defer func() {
+		if committed {
+			return
+		}
+		for _, m := range c.NewMounts[origNewMountsLen:] {
+			if m.Name != "" {
+				if delErr := c.Buildah.Delete(m.Name); delErr != nil {
+					logger.Warn("failed to cleanup container %s after PreProcess rollback: %v", m.Name, delErr)
+				}
+			}
+		}
+		c.NewMounts = c.NewMounts[:origNewMountsLen]
+		cluster.Status.Mounts = origMounts
+		cluster.Spec.Image = origSpecImages
+	}()
+
 	for _, img := range c.NewImages {
+		imgType := imageTypeByName[img]
 		existingMounts := findMountsByImageName(cluster.Status.Mounts, img)
 		if len(existingMounts) > 0 {
 			if !ForceOverride {
 				continue
 			}
-			logger.Debug("trying to override app %s (%d existing mounts)", img, len(existingMounts))
-			for _, oldMount := range existingMounts {
-				if oldMount.Name != "" {
-					if err := c.Buildah.Delete(oldMount.Name); err != nil {
-						return err
+			// For RootfsImage same-tag ForceOverride, keep old mounts and
+			// containers intact so mountRootfsImageForArchs can preserve
+			// instance-level env and rollback cleanly on failure; old containers
+			// are cleaned up by UpgradeIfNeed after ReplaceRootfsImage succeeds.
+			if imgType != string(v2.RootfsImage) {
+				logger.Debug("trying to override app %s (%d existing mounts)", img, len(existingMounts))
+				for _, oldMount := range existingMounts {
+					if oldMount.Name != "" {
+						if err := c.Buildah.Delete(oldMount.Name); err != nil {
+							return err
+						}
 					}
 				}
+				cluster.Status.Mounts = removeMountsByImageName(cluster.Status.Mounts, img)
 			}
-			cluster.Status.Mounts = removeMountsByImageName(cluster.Status.Mounts, img)
 		}
 
-		imgType := imageTypeByName[img]
 		isApp := imgType == "" || imgType == string(v2.AppImage)
 		if isApp {
 			newMounts, err := mountAppImageForArchs(c.Buildah, cluster, img, clusterArchs, false, c.ExtraEnvs)
@@ -574,6 +700,11 @@ func (c *InstallProcessor) PreProcess(cluster *v2.Cluster) error {
 			mount.Arch = targetArch
 		}
 		if err = ociToImageMountFromRef(c.Buildah, mount, pullRef); err != nil {
+			if bderInfo.Container != "" {
+				if delErr := c.Buildah.Delete(bderInfo.Container); delErr != nil {
+					logger.Warn("failed to cleanup container %s after inspect failure: %v", bderInfo.Container, delErr)
+				}
+			}
 			return err
 		}
 		mount.Env = maps.Merge(mount.Env, c.ExtraEnvs)
@@ -587,6 +718,7 @@ func (c *InstallProcessor) PreProcess(cluster *v2.Cluster) error {
 	}
 	c.Runtime = rt
 	setMaintenanceContext(rt, c.maintenanceContext)
+	committed = true
 	return nil
 }
 

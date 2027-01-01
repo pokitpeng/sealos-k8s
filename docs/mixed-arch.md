@@ -24,8 +24,8 @@
    - 同步至内建 `sealos.hub:5000` 时，自动将 `pause`、`kube-proxy`、`coredns`、`lvscare` 以及多架构 `AppImage` 内置容器镜像合并为标准多架构 Manifest List / OCI Image Index。
    - 扩容追加新架构或覆盖重装应用时自动保留并合并 `master0` 现有架构标签，各节点 `containerd 2.x` 按本机平台透明拉取；单架构集群仍走零额外开销原路径。
 6. **混部集群 Kubernetes 平滑滚动升级（逐 minor）**
-   - 支持在 `amd64 + arm64` 混部集群上直接执行 `sealos run <新版 K8s 镜像>` 逐 minor 平滑升级（如 `v1.34.13 → v1.35.12 → v1.36.8`），升级前自动 Fail-Closed 校验版本合法性（拒绝跨主版本、降级与跨 minor 跳级，允许同版本重放恢复）并强制探测全节点架构。
-   - 目标 `RootfsImage` 必须同时包含集群所需全部架构；若缺失任一架构则直接 Fail-Closed 并回滚本轮临时容器，不污染现有集群状态。升级成功后自动保留原有隔离运行时配置（`SEALOS_SYS_CRI_*` / `criData` / `registryPort`）并 best-effort 清理旧 Rootfs 容器。
+   - 支持在 `amd64 + arm64` 混部集群上直接执行 `sealos run <新版 K8s 镜像>` 逐 minor 平滑升级（如 `v1.34.13 → v1.35.12 → v1.36.8`），升级前自动 Fail-Closed 校验全部已有 Rootfs 挂载的版本合法性（拒绝单次命令传入多个不同 `RootfsImage`、跨主版本、降级与跨 minor 跳级，允许同版本重放恢复），并强制探测全部节点（含独立 `registry` 节点）架构。
+   - 目标 `RootfsImage` 必须同时包含集群所需全部架构；若缺失任一架构则直接 Fail-Closed 并回滚本轮临时容器，不污染现有集群状态。同 Tag 强制重装（`--force`）会保持旧挂载与旧容器完整直至升级成功后原子替换并 best-effort 清理旧容器。升级过程按实例级配置白名单继承原有隔离运行时与仓库配置（`SEALOS_SYS_CRI_*` / `criData` / `registry*` / `defaultVIP` / `disableApparmor`），不覆盖新镜像默认键（如 `sandboxImage`）。
    - **边界说明**：混部集群上的 `PatchImage` 安装仍处于拦截状态（仅支持 `RootfsImage` 升级与 `AppImage` 安装）。
 
 ---

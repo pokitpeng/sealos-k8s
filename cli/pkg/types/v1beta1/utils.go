@@ -268,6 +268,26 @@ func (c *Cluster) ReplaceRootfsImage() {
 	if c == nil || len(c.Status.Mounts) < 2 {
 		return
 	}
+	// When upgrading a legacy single-arch cluster (empty Arch) from a
+	// cross-architecture operator host, all explicit-Arch rootfs mounts share
+	// a single architecture. Fold legacy empty-Arch mounts into that sole
+	// explicit architecture group instead of runtime.GOARCH so the old mount
+	// and Spec.Image entry are cleanly replaced.
+	explicitArchs := sets.NewString()
+	for i := range c.Status.Mounts {
+		img := c.Status.Mounts[i]
+		if !img.IsRootFs() || img.Labels[ImageKubeVersionKey] == "" {
+			continue
+		}
+		if norm := NormalizeArch(img.Arch); norm != "" {
+			explicitArchs.Insert(norm)
+		}
+	}
+	legacyArchKey := ""
+	if explicitArchs.Len() == 1 {
+		legacyArchKey = explicitArchs.List()[0]
+	}
+
 	// Group rootfs mounts by normalized architecture so mixed-arch clusters
 	// can retain distinct amd64 and arm64 rootfs mounts for the same image.
 	var archOrder []string
@@ -280,7 +300,14 @@ func (c *Cluster) ReplaceRootfsImage() {
 		if img.Labels[ImageKubeVersionKey] == "" {
 			continue
 		}
-		archKey := img.EffectiveArch()
+		archKey := NormalizeArch(img.Arch)
+		if archKey == "" {
+			if legacyArchKey != "" {
+				archKey = legacyArchKey
+			} else {
+				archKey = img.EffectiveArch()
+			}
+		}
 		if _, exists := archIndices[archKey]; !exists {
 			archOrder = append(archOrder, archKey)
 		}

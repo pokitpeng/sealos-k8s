@@ -752,7 +752,7 @@ func TestKubeadmRuntimeUpgradeRejectsInvalidVersionTransitions(t *testing.T) {
 			name:    "reject_minor_skip",
 			curr:    "v1.34.13",
 			target:  "v1.36.8",
-			wantErr: "more than one",
+			wantErr: "more than one minor",
 		},
 	}
 

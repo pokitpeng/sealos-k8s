@@ -265,7 +265,7 @@ func (k *KubeadmRuntime) Upgrade(version string) error {
 		}
 		if v0.Minor()+1 < v1.Minor() {
 			return fmt.Errorf(
-				"cannot be upgraded across more than one major releases, %s -> %s",
+				"cannot be upgraded across more than one minor releases, %s -> %s",
 				currVersion,
 				version,
 			)
